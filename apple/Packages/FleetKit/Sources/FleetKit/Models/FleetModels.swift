@@ -3,6 +3,7 @@ import Foundation
 public enum OsKind: String, Codable, Sendable {
     case macos
     case linux
+    case windows
 }
 
 public enum CoreKind: String, Codable, Sendable {

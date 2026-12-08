@@ -129,3 +129,88 @@ import Testing
     #expect(SemanticVersion("v0.1.7")! == SemanticVersion("0.1.7")!)
     #expect(SemanticVersion("v0.1.7-beta.1")! == SemanticVersion("0.1.7")!)
 }
+
+@Test func decodeWindowsSnapshotJSON() throws {
+    let json = """
+    {
+      "timestamp": 1732520000000,
+      "host": {
+        "hostname": "windows1",
+        "os": "windows",
+        "os_version": "Windows 11 Pro 24H2 (26200)",
+        "arch": "x86_64",
+        "uptime_secs": 36000,
+        "boot_id": "windows-boot-1732484000",
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor"
+      },
+      "cpu": {
+        "total_pct": 18.5,
+        "user_pct": 14.0,
+        "system_pct": 4.5,
+        "iowait_pct": 0.0,
+        "idle_pct": 81.5,
+        "load_avg": [5.92, 5.10, 4.80],
+        "cores": [{ "index": 0, "usage_pct": 22.0, "kind": "standard" }],
+        "top_processes": [{ "pid": 1234, "name": "python.exe", "user": "micro", "cpu_pct": 120.5, "memory_bytes": 2147483648 }]
+      },
+      "memory": {
+        "total_bytes": 68719476736,
+        "used_bytes": 24000000000,
+        "used_pct": 34.9,
+        "app_bytes": 20000000000,
+        "wired_bytes": 4000000000,
+        "compressed_bytes": 0,
+        "cached_bytes": 12000000000,
+        "free_bytes": 32719476736,
+        "swap_used_bytes": 0,
+        "swap_total_bytes": 17179869184,
+        "pressure_level": "normal",
+        "pressure_pct": 34.9,
+        "psi_some_avg10": null,
+        "psi_full_avg10": null,
+        "top_processes": [{ "pid": 1234, "name": "python.exe", "user": "micro", "memory_bytes": 2147483648, "oom_score": null }]
+      },
+      "disks": {
+        "primary_used_pct": 54.2,
+        "total_read_bps": 4194304,
+        "total_write_bps": 2097152,
+        "volumes": [{
+          "id": "C:",
+          "name": "Local Disk (C:)",
+          "mount_point": "C:\\\\",
+          "filesystem": "NTFS",
+          "is_external": false,
+          "is_primary": true,
+          "total_bytes": 2000000000000,
+          "used_bytes": 1084000000000,
+          "free_bytes": 916000000000,
+          "used_pct": 54.2,
+          "read_bps": 4194304,
+          "write_bps": 2097152
+        }],
+        "top_processes": []
+      },
+      "network": {
+        "upload_bps": 65536,
+        "download_bps": 262144,
+        "interfaces": [{
+          "name": "Tailscale",
+          "display_name": "Tailscale",
+          "is_up": true,
+          "is_physical": false,
+          "ipv4": ["100.88.44.42"],
+          "ipv6": ["fd7a:115c:a1e0::fb39:2c2a"],
+          "upload_bps": 4096,
+          "download_bps": 8192
+        }],
+        "top_processes": []
+      },
+      "active_alerts": []
+    }
+    """
+    let snap = try FleetJSON.makeDecoder().decode(HostSnapshot.self, from: Data(json.utf8))
+    #expect(snap.host.hostname == "windows1")
+    #expect(snap.host.os == .windows)
+    #expect(snap.disks.volumes.first?.mountPoint == "C:\\")
+    #expect(snap.network.interfaces.first?.displayName == "Tailscale")
+}

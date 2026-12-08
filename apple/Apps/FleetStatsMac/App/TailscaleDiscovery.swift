@@ -15,6 +15,7 @@ struct DiscoveredTailscalePeer: Identifiable, Sendable, Equatable {
     let ipv4: String
     let os: String
     let isOnline: Bool
+    var dnsResolves: Bool = false
     var fleetdStatus: PeerFleetdStatus
     var detectedPort: Int
 
@@ -24,17 +25,23 @@ struct DiscoveredTailscalePeer: Identifiable, Sendable, Equatable {
 
     var preferredAddress: String {
         let trimmed = dnsName.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return trimmed.isEmpty ? ipv4 : trimmed
+        return (dnsResolves && !trimmed.isEmpty) ? trimmed : ipv4
     }
 
     var isLinux: Bool {
         os.lowercased() == "linux"
     }
 
+    var isWindows: Bool {
+        os.lowercased() == "windows"
+    }
+
     var sshCopyTokenCommand: String {
         let target = preferredAddress
         if isLinux {
             return "ssh \(target) 'sudo fleetd --config /etc/fleetd/config.toml print-token' | pbcopy"
+        } else if isWindows {
+            return "ssh \(target) '\"C:\\Program Files\\FleetStats\\fleetd.exe\" --config \"C:\\ProgramData\\FleetStats\\fleetd\\config.toml\" print-token' | pbcopy"
         } else {
             return "ssh \(target) 'fleetd print-token' | pbcopy"
         }
@@ -83,6 +90,7 @@ enum TailscaleDiscovery {
             for peer in rawPeers {
                 group.addTask {
                     var updated = peer
+                    updated.dnsResolves = !peer.dnsName.isEmpty && resolvesDNS(peer.dnsName)
                     if peer.isOnline {
                         let (status, foundPort) = await probeFleetdPorts(ip: peer.ipv4, ports: portsToProbe)
                         updated.fleetdStatus = status
@@ -104,6 +112,17 @@ enum TailscaleDiscovery {
                 return lhs.hostName.localizedCaseInsensitiveCompare(rhs.hostName) == .orderedAscending
             }
         }
+    }
+
+    private static func resolvesDNS(_ hostname: String) -> Bool {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(hostname, nil, &hints, &res)
+        if let res {
+            freeaddrinfo(res)
+        }
+        return status == 0
     }
 
     private static func sortRank(_ peer: DiscoveredTailscalePeer) -> Int {
@@ -185,8 +204,8 @@ enum TailscaleDiscovery {
         for (key, dto) in peerMap {
             let os = dto.OS ?? ""
             let lowerOS = os.lowercased()
-            // Focus on Mac & Linux fleet machines (skip phones/tablets)
-            guard lowerOS == "macos" || lowerOS == "linux" else { continue }
+            // Focus on Mac, Linux & Windows fleet machines (skip phones/tablets)
+            guard lowerOS == "macos" || lowerOS == "linux" || lowerOS == "windows" else { continue }
             let ipv4 = dto.TailscaleIPs?.first(where: { !$0.contains(":") }) ?? ""
             guard !ipv4.isEmpty else { continue }
             let dns = (dto.DNSName ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))

@@ -119,6 +119,7 @@ struct PopoverRootView: View {
             switch state?.snapshot?.host.os {
             case .linux: return "server.rack"
             case .macos: return "macmini"
+            case .windows: return "pc"
             case nil: return "desktopcomputer"
             }
         }()

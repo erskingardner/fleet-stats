@@ -47,3 +47,15 @@ if [[ "${BUILD_LINUX:-0}" == "1" ]]; then
     echo "NOTE: Install cargo-zigbuild (brew install zig && cargo install cargo-zigbuild) or build directly on your Linux host with: cd agent && cargo build --release"
   fi
 fi
+
+# Optional Windows x86_64 cross-build via mingw-w64 if installed
+if [[ "${BUILD_WINDOWS:-0}" == "1" ]]; then
+  if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 && rustup target list --installed | grep -q "x86_64-pc-windows-gnu"; then
+    echo "==> Cross-compiling Windows x86_64 via mingw-w64..."
+    (cd "$AGENT_DIR" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc cargo build --release --target x86_64-pc-windows-gnu)
+    cp "$AGENT_DIR/target/x86_64-pc-windows-gnu/release/fleetd.exe" "$OUT_DIR/fleetd-windows-x86_64.exe"
+    echo "==> Windows binary staged at: $OUT_DIR/fleetd-windows-x86_64.exe"
+  else
+    echo "NOTE: Install mingw-w64 (brew install mingw-w64 && rustup target add x86_64-pc-windows-gnu) or build on Windows with: cd agent && cargo build --release"
+  fi
+fi

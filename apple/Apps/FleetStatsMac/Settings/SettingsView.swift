@@ -698,13 +698,21 @@ private struct RemoteUpdateSheet: View {
         )
     }
 
+    private var detectedOSLabel: String {
+        switch detectedOS {
+        case .linux: "Linux (systemd)"
+        case .macos: "macOS"
+        case .windows: "Windows (Service)"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Update \(host.name)")
                         .font(.headline)
-                    Text("\(host.address) · \(detectedOS == .linux ? "Linux (systemd)" : "macOS") · v\(currentAgentVersion) → v\(updater.latestKnownVersion.description)")
+                    Text("\(host.address) · \(detectedOSLabel) · v\(currentAgentVersion) → v\(updater.latestKnownVersion.description)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -713,7 +721,7 @@ private struct RemoteUpdateSheet: View {
 
             Form {
                 TextField("SSH Username", text: $sshUsername, prompt: Text("Default (~/.ssh/config or \(NSUserName()))"))
-                if detectedOS == .linux {
+                if detectedOS == .linux || detectedOS == .windows {
                     Toggle("Switch to zero-token Tailscale trust (--no-token)", isOn: $switchToZeroToken)
                 }
             }
@@ -985,7 +993,7 @@ private struct AddMachineSheet: View {
                     Circle()
                         .fill(peer.isOnline ? Color.green : Color.gray.opacity(0.45))
                         .frame(width: 6.5, height: 6.5)
-                    Image(systemName: peer.isLinux ? "server.rack" : "macmini")
+                    Image(systemName: peer.isLinux ? "server.rack" : (peer.isWindows ? "pc" : "macmini"))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 1) {
@@ -1083,12 +1091,20 @@ private struct AddMachineSheet: View {
 
 private struct InstallCommandSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var platform = 0 // 0 = Linux systemd, 1 = macOS launchd
+    @State private var platform = 0 // 0 = Linux systemd, 1 = macOS launchd, 2 = Windows Service
     @State private var requireToken = false
     @State private var generatedToken = KeychainStore.generateRandomToken()
     @State private var copied = false
 
     private var command: String {
+        if platform == 2 {
+            let psURL = "https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scripts/install-windows.ps1"
+            if requireToken {
+                return "& ([scriptblock]::Create((irm '\(psURL)'))) -Token '\(generatedToken)'"
+            } else {
+                return "irm '\(psURL)' | iex"
+            }
+        }
         let baseURL = "https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scripts/install.sh"
         let shell = platform == 0 ? "sudo sh" : "sh"
         if requireToken {
@@ -1114,7 +1130,8 @@ private struct InstallCommandSheet: View {
 
             Picker("Platform", selection: $platform) {
                 Text("Linux (systemd)").tag(0)
-                Text("macOS (Mac Mini / iMac)").tag(1)
+                Text("macOS").tag(1)
+                Text("Windows (PowerShell)").tag(2)
             }
             .pickerStyle(.segmented)
 

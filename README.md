@@ -1,13 +1,13 @@
 # FleetStats
 
-A lightweight, native macOS menu bar monitor for your local Mac and your Tailscale fleet (Apple Silicon Macs, Intel Macs, and Linux).
+A lightweight, native macOS menu bar monitor for your local Mac and your Tailscale fleet (Apple Silicon Macs, Intel Macs, Linux, and Windows).
 
 ![FleetStats menu bar strip, local Mac CPU telemetry, and remote Linux memory pressure over Tailscale](docs/screenshots/hero.png)
 
 ## Features
 
 - **Native macOS Menu Bar Strip** — Compact, zero-jitter tabular display (`CPU` · `RAM` · `SSD` · `↑↓` with synchronized network units). Click any metric to jump straight to that tab.
-- **Multi-Machine Tailscale Fleet** — Monitor Apple Silicon Macs, Intel Macs, and Linux boxes (`x86_64` & `arm64`) from one popover with automatic Tailscale peer discovery and 1-click adding.
+- **Multi-Machine Tailscale Fleet** — Monitor Apple Silicon Macs, Intel Macs, Linux boxes (`x86_64` & `arm64`), and Windows PCs (`x86_64` & `arm64`) from one popover with automatic Tailscale peer discovery and 1-click adding.
 - **Deep System Telemetry**
   - **CPU**: Total %, User/Sys/IOWait, 1m/5m/15m load average, Apple Silicon P/E per-core bars, and top CPU processes.
   - **RAM**: Native macOS memory pressure & Linux PSI (`/proc/pressure/memory`), breakdown bar (App, Wired/Kernel, Compressed, Cached, Free, Swap), and Linux `oom_score` badges.
@@ -38,7 +38,12 @@ curl -fsSL https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scri
 curl -fsSL https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scripts/install.sh | sh
 ```
 
-*(Zero-token Tailscale-only mode is enabled by default — `fleetd` restricts peers to Tailscale/loopback IPs and blocks all browser/DNS-rebinding requests. For shared Tailnets, pass `--require-token` or `--token "fls_..."` via `sh -s -- --require-token`.)*
+**Windows (Windows 10/11 & Server — `x86_64` & `arm64`, native Windows Service, elevated PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scripts/install-windows.ps1 | iex
+```
+
+*(Zero-token Tailscale-only mode is enabled by default — `fleetd` restricts peers to Tailscale/loopback IPs and blocks all browser/DNS-rebinding requests. For shared Tailnets, pass `--require-token` or `--token "fls_..."` via `sh -s -- --require-token`, or `-RequireToken` / `-Token "fls_..."` on Windows.)*
 
 ## Architecture
 
@@ -58,7 +63,7 @@ NOTARY_PROFILE="fleetstats-notary" ./scripts/build-dmg.sh
 
 ## Cutting a GitHub Release
 
-Push a version tag to trigger `.github/workflows/release.yml`, which builds static Linux `x86_64`/`aarch64` binaries, Universal macOS `fleetd`, and a signed & notarized `FleetStats.dmg`:
+Push a version tag to trigger `.github/workflows/release.yml`, which builds static Linux `x86_64`/`aarch64` binaries, Windows `x86_64`/`aarch64` binaries, Universal macOS `fleetd`, and a signed & notarized `FleetStats.dmg`:
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0

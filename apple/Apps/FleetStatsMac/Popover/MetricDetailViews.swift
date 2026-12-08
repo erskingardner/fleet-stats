@@ -196,12 +196,16 @@ struct RAMDetailView: View {
                 let cols = [GridItem(.flexible()), GridItem(.flexible())]
                 LazyVGrid(columns: cols, spacing: 5) {
                     breakdownRow("App", mem.appBytes, .blue)
-                    breakdownRow(snapshot.host.os == .linux ? "Kernel / Slab" : "Wired", mem.wiredBytes, .orange)
+                    breakdownRow(
+                        snapshot.host.os == .linux ? "Kernel / Slab" : (snapshot.host.os == .windows ? "Kernel / Pool" : "Wired"),
+                        mem.wiredBytes,
+                        .orange
+                    )
                     breakdownRow("Compressed", mem.compressedBytes, .purple)
                     breakdownRow("Cached", mem.cachedBytes, .teal)
                     breakdownRow("Free", mem.freeBytes, .secondary.opacity(0.45))
                     breakdownRow(
-                        "Swap",
+                        snapshot.host.os == .windows ? "Pagefile" : "Swap",
                         mem.swapUsedBytes,
                         mem.swapUsedBytes > 0 ? .red.opacity(0.8) : .secondary.opacity(0.4),
                         subtitle: mem.swapTotalBytes > 0 ? "/ \(ByteFormatters.bytes(mem.swapTotalBytes))" : nil
