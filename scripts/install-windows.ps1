@@ -198,15 +198,21 @@ try {
 
     # Register or update native Windows Service
     $binCmd = "`"$BinaryPath`" --config `"$ConfigPath`" serve --service"
+    $svcDesc = "Lightweight system telemetry agent for FleetStats (Tailscale-only)"
     $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($null -eq $existingSvc) {
         Write-Host "==> Creating Windows Service '$ServiceName'..."
-        & sc.exe create $ServiceName binPath= $binCmd start= auto DisplayName= "FleetStats Telemetry Agent (fleetd)" | Out-Null
+        New-Service `
+            -Name $ServiceName `
+            -BinaryPathName $binCmd `
+            -DisplayName "FleetStats Telemetry Agent (fleetd)" `
+            -Description $svcDesc `
+            -StartupType Automatic | Out-Null
     } else {
         Write-Host "==> Updating Windows Service '$ServiceName'..."
-        & sc.exe config $ServiceName binPath= $binCmd start= auto DisplayName= "FleetStats Telemetry Agent (fleetd)" | Out-Null
+        Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -Value $binCmd
+        Set-Service -Name $ServiceName -StartupType Automatic -Description $svcDesc
     }
-    & sc.exe description $ServiceName "Lightweight system telemetry agent for FleetStats (Tailscale-only)" | Out-Null
     if (Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue) {
         & sc.exe config $ServiceName depend= Tailscale | Out-Null
     }
@@ -215,8 +221,12 @@ try {
 
     Write-Host "==> Starting $ServiceName service..."
     Start-Service -Name $ServiceName
-    Start-Sleep -Seconds 1
+    Start-Sleep -Seconds 2
     $svcState = (Get-Service -Name $ServiceName).Status
+    if ($svcState -ne "Running") {
+        Write-Error "Service '$ServiceName' failed to stay running (state: $svcState)"
+        exit 1
+    }
 
     $FinalToken = (& $BinaryPath --config $ConfigPath print-token 2>$null | Out-String).Trim()
     $TsIp = $null
