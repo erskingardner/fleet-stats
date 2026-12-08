@@ -15,6 +15,7 @@ struct DiscoveredTailscalePeer: Identifiable, Sendable, Equatable {
     let ipv4: String
     let os: String
     let isOnline: Bool
+    var dnsResolves: Bool = false
     var fleetdStatus: PeerFleetdStatus
     var detectedPort: Int
 
@@ -24,7 +25,7 @@ struct DiscoveredTailscalePeer: Identifiable, Sendable, Equatable {
 
     var preferredAddress: String {
         let trimmed = dnsName.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return trimmed.isEmpty ? ipv4 : trimmed
+        return (dnsResolves && !trimmed.isEmpty) ? trimmed : ipv4
     }
 
     var isLinux: Bool {
@@ -89,6 +90,7 @@ enum TailscaleDiscovery {
             for peer in rawPeers {
                 group.addTask {
                     var updated = peer
+                    updated.dnsResolves = !peer.dnsName.isEmpty && resolvesDNS(peer.dnsName)
                     if peer.isOnline {
                         let (status, foundPort) = await probeFleetdPorts(ip: peer.ipv4, ports: portsToProbe)
                         updated.fleetdStatus = status
@@ -110,6 +112,17 @@ enum TailscaleDiscovery {
                 return lhs.hostName.localizedCaseInsensitiveCompare(rhs.hostName) == .orderedAscending
             }
         }
+    }
+
+    private static func resolvesDNS(_ hostname: String) -> Bool {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(hostname, nil, &hints, &res)
+        if let res {
+            freeaddrinfo(res)
+        }
+        return status == 0
     }
 
     private static func sortRank(_ peer: DiscoveredTailscalePeer) -> Int {
