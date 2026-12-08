@@ -228,11 +228,19 @@ try {
         exit 1
     }
 
-    $FinalToken = (& $BinaryPath --config $ConfigPath print-token 2>$null | Out-String).Trim()
+    $FinalToken = ""
+    try {
+        $FinalToken = (& $BinaryPath --config $ConfigPath print-token 2>$null | Out-String).Trim()
+    } catch {}
     $TsIp = $null
     $tsCli = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
     if (Test-Path $tsCli) {
-        $TsIp = (& $tsCli ip -4 2>$null | Select-Object -First 1)
+        try {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $TsIp = (& $tsCli ip -4 2>$null | Select-Object -First 1)
+            $ErrorActionPreference = $prevEap
+        } catch {}
     }
     if ([string]::IsNullOrWhiteSpace($TsIp)) {
         $TsIp = $env:COMPUTERNAME
