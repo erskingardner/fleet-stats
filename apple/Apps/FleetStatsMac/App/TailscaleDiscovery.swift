@@ -31,10 +31,16 @@ struct DiscoveredTailscalePeer: Identifiable, Sendable, Equatable {
         os.lowercased() == "linux"
     }
 
+    var isWindows: Bool {
+        os.lowercased() == "windows"
+    }
+
     var sshCopyTokenCommand: String {
         let target = preferredAddress
         if isLinux {
             return "ssh \(target) 'sudo fleetd --config /etc/fleetd/config.toml print-token' | pbcopy"
+        } else if isWindows {
+            return "ssh \(target) '\"C:\\Program Files\\FleetStats\\fleetd.exe\" --config \"C:\\ProgramData\\FleetStats\\fleetd\\config.toml\" print-token' | pbcopy"
         } else {
             return "ssh \(target) 'fleetd print-token' | pbcopy"
         }
@@ -185,8 +191,8 @@ enum TailscaleDiscovery {
         for (key, dto) in peerMap {
             let os = dto.OS ?? ""
             let lowerOS = os.lowercased()
-            // Focus on Mac & Linux fleet machines (skip phones/tablets)
-            guard lowerOS == "macos" || lowerOS == "linux" else { continue }
+            // Focus on Mac, Linux & Windows fleet machines (skip phones/tablets)
+            guard lowerOS == "macos" || lowerOS == "linux" || lowerOS == "windows" else { continue }
             let ipv4 = dto.TailscaleIPs?.first(where: { !$0.contains(":") }) ?? ""
             guard !ipv4.isEmpty else { continue }
             let dns = (dto.DNSName ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))

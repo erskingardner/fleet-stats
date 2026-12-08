@@ -10,6 +10,7 @@ struct RemoteUpdateResult: Sendable {
 
 enum RemoteAgentUpdater {
     private static let installScriptURL = "https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scripts/install.sh"
+    private static let windowsInstallScriptURL = "https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scripts/install-windows.ps1"
     private static let macAppUpdateScriptURL = "https://raw.githubusercontent.com/erskingardner/fleet-stats/main/scripts/update-macos-app.sh"
 
     /// Strictly validates an SSH host or username to block option injection (`-o...`) or shell metacharacters.
@@ -43,6 +44,9 @@ enum RemoteAgentUpdater {
             }
         case .macos:
             return "curl -fsSL \(macAppUpdateScriptURL) | sh"
+        case .windows:
+            let extra = switchToZeroToken ? " -NoToken" : ""
+            return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& ([scriptblock]::Create((irm '\(windowsInstallScriptURL)')))\(extra)\""
         }
     }
 
