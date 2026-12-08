@@ -63,23 +63,39 @@ pub fn default_config_dir() -> PathBuf {
             return PathBuf::from(xdg).join("fleetd");
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            #[cfg(target_os = "macos")]
-            {
-                return PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("FleetStats")
-                    .join("fleetd");
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                return PathBuf::from(home).join(".config").join("fleetd");
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("FleetStats").join("fleetd");
             }
         }
+        let program_data =
+            std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        return PathBuf::from(program_data)
+            .join("FleetStats")
+            .join("fleetd");
     }
-    PathBuf::from("/etc/fleetd")
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                #[cfg(target_os = "macos")]
+                {
+                    return PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("FleetStats")
+                        .join("fleetd");
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return PathBuf::from(home).join(".config").join("fleetd");
+                }
+            }
+        }
+        PathBuf::from("/etc/fleetd")
+    }
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -88,26 +104,44 @@ pub fn default_data_dir() -> PathBuf {
             return PathBuf::from(xdg).join("fleetd");
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            #[cfg(target_os = "macos")]
-            {
-                return PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            if !local_appdata.is_empty() {
+                return PathBuf::from(local_appdata)
                     .join("FleetStats")
                     .join("fleetd");
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                return PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("fleetd");
+        }
+        let program_data =
+            std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        return PathBuf::from(program_data)
+            .join("FleetStats")
+            .join("fleetd");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                #[cfg(target_os = "macos")]
+                {
+                    return PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("FleetStats")
+                        .join("fleetd");
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return PathBuf::from(home)
+                        .join(".local")
+                        .join("share")
+                        .join("fleetd");
+                }
             }
         }
+        PathBuf::from("/var/lib/fleetd")
     }
-    PathBuf::from("/var/lib/fleetd")
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -203,6 +237,7 @@ pub fn is_allowed_host_header(raw_host: &str) -> bool {
 }
 
 /// Detect local Tailscale IPv4/IPv6 addresses via POSIX `getifaddrs`.
+#[cfg(unix)]
 pub fn detect_tailscale_ips() -> Vec<IpAddr> {
     let mut found = Vec::new();
     unsafe {
@@ -238,6 +273,80 @@ pub fn detect_tailscale_ips() -> Vec<IpAddr> {
             libc::freeifaddrs(ifap);
         }
     }
+    found
+}
+
+/// Detect local Tailscale IPv4/IPv6 addresses via Win32 `GetAdaptersAddresses`.
+#[cfg(windows)]
+pub fn detect_tailscale_ips() -> Vec<IpAddr> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    let mut found = Vec::new();
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+
+    for _ in 0..3 {
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                0,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+        if ret == ERROR_BUFFER_OVERFLOW {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        if ret != NO_ERROR {
+            return found;
+        }
+        break;
+    }
+
+    unsafe {
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let adapter = &*cur;
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let ua = &*unicast;
+                let sa = ua.Address.lpSockaddr;
+                if !sa.is_null() {
+                    let family = (*sa).sa_family;
+                    if family == AF_INET {
+                        let sin = &*(sa as *const SOCKADDR_IN);
+                        let v4 = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                        if is_tailscale_ipv4(v4) {
+                            let ip = IpAddr::V4(v4);
+                            if !found.contains(&ip) {
+                                found.push(ip);
+                            }
+                        }
+                    } else if family == AF_INET6 {
+                        let sin6 = &*(sa as *const SOCKADDR_IN6);
+                        let v6 = Ipv6Addr::from(sin6.sin6_addr.u.Byte);
+                        if is_tailscale_ipv6(v6) {
+                            let ip = IpAddr::V6(v6);
+                            if !found.contains(&ip) {
+                                found.push(ip);
+                            }
+                        }
+                    }
+                }
+                unicast = ua.Next;
+            }
+            cur = adapter.Next;
+        }
+    }
+
     found
 }
 

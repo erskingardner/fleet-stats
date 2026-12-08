@@ -55,6 +55,9 @@ enum Commands {
         /// Exit automatically if the given parent PID disappears (used when bundled inside FleetStats.app)
         #[arg(long)]
         parent_pid: Option<i32>,
+        /// Run as a native Windows Service under the Service Control Manager
+        #[arg(long, default_value_t = false)]
+        service: bool,
     },
     /// Initialize config file (zero-token Tailscale-only mode by default)
     Init {
@@ -77,8 +80,7 @@ enum Commands {
     Snapshot,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -99,6 +101,7 @@ async fn main() {
         db: None,
         allow_non_tailscale: false,
         parent_pid: None,
+        service: false,
     }) {
         Commands::Init {
             bind,
@@ -156,6 +159,7 @@ async fn main() {
             db,
             allow_non_tailscale,
             parent_pid,
+            service,
         } => {
             let mut cfg = match AgentConfig::load_or_create(&cfg_path) {
                 Ok(c) => c,
@@ -188,7 +192,27 @@ async fn main() {
                 std::process::exit(1);
             }
 
-            if let Err(e) = run_server(cfg, cfg_path, parent_pid).await {
+            if service {
+                #[cfg(windows)]
+                {
+                    if let Err(e) = windows_svc::run(cfg, cfg_path) {
+                        error!("fleetd Windows service exited with error: {e}");
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                #[cfg(not(windows))]
+                {
+                    error!("--service is only supported on Windows");
+                    std::process::exit(1);
+                }
+            }
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed creating tokio runtime");
+            if let Err(e) = rt.block_on(run_server(cfg, cfg_path, parent_pid, None)) {
                 error!("fleetd exited with error: {e}");
                 std::process::exit(1);
             }
@@ -200,6 +224,7 @@ async fn run_server(
     cfg: AgentConfig,
     config_path: PathBuf,
     parent_pid: Option<i32>,
+    external_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), String> {
     let storage = Arc::new(Storage::open(
         &cfg.db_path,
@@ -326,7 +351,7 @@ async fn run_server(
         }));
     }
 
-    shutdown_signal(parent_pid).await;
+    shutdown_signal(parent_pid, external_shutdown).await;
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_millis(300), async {
         for h in handles {
@@ -340,7 +365,10 @@ async fn run_server(
     Ok(())
 }
 
-async fn shutdown_signal(parent_pid: Option<i32>) {
+async fn shutdown_signal(
+    parent_pid: Option<i32>,
+    external_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -357,6 +385,15 @@ async fn shutdown_signal(parent_pid: Option<i32>) {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
+    let external = async {
+        match external_shutdown {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+
     let parent_gone = async {
         let Some(ppid) = parent_pid else {
             return std::future::pending::<()>().await;
@@ -372,12 +409,135 @@ async fn shutdown_signal(parent_pid: Option<i32>) {
                     break;
                 }
             }
+            #[cfg(windows)]
+            {
+                if !is_windows_pid_alive(ppid as u32) {
+                    info!(parent_pid = ppid, "parent process exited; shutting down fleetd");
+                    break;
+                }
+            }
         }
     };
 
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = external => {},
         _ = parent_gone => {},
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(h);
+        ok
+    }
+}
+
+#[cfg(windows)]
+mod windows_svc {
+    use super::{AgentConfig, PathBuf, run_server};
+    use std::ffi::OsString;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+    use tracing::error;
+    use windows_service::define_windows_service;
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    };
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+    use windows_service::service_dispatcher;
+
+    const SERVICE_NAME: &str = "fleetd";
+    static START_ARGS: OnceLock<Mutex<Option<(AgentConfig, PathBuf)>>> = OnceLock::new();
+
+    pub fn run(cfg: AgentConfig, cfg_path: PathBuf) -> Result<(), String> {
+        let slot = START_ARGS.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some((cfg, cfg_path));
+        service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+            .map_err(|e| format!("service_dispatcher::start failed: {e}"))
+    }
+
+    define_windows_service!(ffi_service_main, service_main);
+
+    fn service_main(_arguments: Vec<OsString>) {
+        if let Err(e) = run_service_inner() {
+            error!("Windows service error: {e}");
+        }
+    }
+
+    fn run_service_inner() -> Result<(), String> {
+        let (cfg, cfg_path) = START_ARGS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| "missing service startup config".to_string())?;
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown_tx = Mutex::new(Some(shutdown_tx));
+
+        let status_handle =
+            service_control_handler::register(SERVICE_NAME, move |control_event| {
+                match control_event {
+                    ServiceControl::Stop | ServiceControl::Shutdown => {
+                        if let Ok(mut guard) = shutdown_tx.lock() {
+                            if let Some(tx) = guard.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        ServiceControlHandlerResult::NoError
+                    }
+                    ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                    _ => ServiceControlHandlerResult::NotImplemented,
+                }
+            })
+            .map_err(|e| format!("failed registering service control handler: {e}"))?;
+
+        let _ = status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::Running,
+            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed creating tokio runtime: {e}"))?;
+
+        let run_result = rt.block_on(run_server(cfg, cfg_path, None, Some(shutdown_rx)));
+
+        let exit_code = if run_result.is_ok() {
+            ServiceExitCode::Win32(0)
+        } else {
+            ServiceExitCode::ServiceSpecific(1)
+        };
+
+        let _ = status_handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::Stopped,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code,
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
+        });
+
+        run_result
     }
 }

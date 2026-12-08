@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum OsKind {
     Macos,
     Linux,
+    Windows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

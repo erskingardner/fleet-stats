@@ -6,6 +6,9 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(target_os = "windows")]
+pub mod windows;
+
 #[derive(Debug, Clone)]
 pub struct OomEvent {
     pub process_name: Option<String>,
@@ -32,8 +35,13 @@ pub fn create_collector() -> Box<dyn PlatformCollector> {
     {
         Box::new(linux::LinuxCollector::new())
     }
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsCollector::new())
+    }
 }
 
+#[cfg(unix)]
 pub fn username_for_uid(uid: u32) -> String {
     unsafe {
         let pw = libc::getpwuid(uid);
