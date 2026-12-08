@@ -653,8 +653,13 @@ impl WindowsCollector {
             next_if_bytes.insert(adapter.luid, (in_octets, out_octets));
 
             let has_ips = !adapter.ipv4.is_empty() || !adapter.ipv6.is_empty();
-            // Skip disconnected/unused virtual adapters with no IPs and no traffic
-            if !is_up && !has_ips && upload_bps == 0 && download_bps == 0 {
+            let has_routable_ip = adapter.ipv4.iter().any(|s| !s.starts_with("169.254."))
+                || adapter
+                    .ipv6
+                    .iter()
+                    .any(|s| !s.to_ascii_lowercase().starts_with("fe80:"));
+            // Skip disconnected/unused adapters with no routable IPs and no traffic
+            if !is_up && !has_routable_ip && upload_bps == 0 && download_bps == 0 {
                 continue;
             }
             if !is_physical && !is_tailscale && !has_ips && upload_bps == 0 && download_bps == 0 {
