@@ -13,12 +13,13 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -37,6 +38,24 @@ pub struct BroadcastEvent {
 }
 
 impl BroadcastEvent {
+    pub fn from_snapshot(data: &HostSnapshot) -> Option<Self> {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            data: &'a HostSnapshot,
+        }
+        let json = serde_json::to_string(&Envelope {
+            kind: "snapshot",
+            data,
+        })
+        .ok()?;
+        Some(Self {
+            event: "snapshot",
+            data: Arc::from(json),
+        })
+    }
+
     pub fn from_message(msg: &StreamMessage) -> Option<Self> {
         let event = match msg {
             StreamMessage::Snapshot { .. } => "snapshot",
@@ -58,6 +77,7 @@ pub struct AppState {
     pub alert_engine: Mutex<AlertEngine>,
     pub tx: broadcast::Sender<BroadcastEvent>,
     pub sse_slots: Arc<Semaphore>,
+    pub last_snapshot_req_ms: AtomicI64,
 }
 
 impl AppState {
@@ -237,6 +257,9 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn get_snapshot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state
+        .last_snapshot_req_ms
+        .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
     let snap = state.latest_snapshot.read().await.clone();
     match snap {
         Some(s) => (StatusCode::OK, Json(s)).into_response(),
@@ -274,7 +297,7 @@ async fn get_stream(State(state): State<Arc<AppState>>) -> Response {
     let rx = state.tx.subscribe();
 
     let initial_stream = futures_util::stream::iter(initial.into_iter().filter_map(|s| {
-        let ev = BroadcastEvent::from_message(&StreamMessage::Snapshot { data: s })?;
+        let ev = BroadcastEvent::from_snapshot(&s)?;
         Some(Ok::<Event, Infallible>(
             Event::default().event(ev.event).data(ev.data.as_ref()),
         ))
@@ -417,6 +440,7 @@ mod tests {
             alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
             tx,
             sse_slots: AppState::new_sse_semaphore(),
+            last_snapshot_req_ms: AtomicI64::new(0),
         });
         router(state)
     }

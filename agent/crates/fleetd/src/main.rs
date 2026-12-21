@@ -13,6 +13,7 @@ use server::{AppState, BroadcastEvent};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use storage::Storage;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -141,9 +142,9 @@ async fn main() {
         },
         Commands::Snapshot => {
             let mut col = collector::create_collector();
-            let _ = col.collect();
+            let _ = col.collect(true);
             std::thread::sleep(Duration::from_millis(500));
-            let res = col.collect();
+            let res = col.collect(true);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&res.snapshot).unwrap_or_default()
@@ -215,7 +216,7 @@ async fn run_server(
     }
 
     // Prime initial counters so first published tick has valid deltas
-    let _ = platform_collector.collect();
+    let _ = platform_collector.collect(false);
 
     let (tx, _) = broadcast::channel::<BroadcastEvent>(64);
     let bind_addrs = resolve_bind_addresses(&cfg.bind);
@@ -236,6 +237,7 @@ async fn run_server(
         alert_engine,
         tx: tx.clone(),
         sse_slots: AppState::new_sse_semaphore(),
+        last_snapshot_req_ms: AtomicI64::new(0),
     });
 
     // Background telemetry sampler loop
@@ -247,10 +249,15 @@ async fn run_server(
 
         loop {
             ticker.tick().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let last_snap_req = sampler_state.last_snapshot_req_ms.load(Ordering::Relaxed);
+            let collect_net_procs = sampler_state.tx.receiver_count() > 0
+                || (last_snap_req > 0 && now_ms.saturating_sub(last_snap_req) < 15_000);
+
             let col_clone = collector.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let mut guard = col_clone.lock().unwrap();
-                guard.collect()
+                guard.collect(collect_net_procs)
             })
             .await;
 
@@ -268,19 +275,8 @@ async fn run_server(
             };
             collected.snapshot.active_alerts = active_alerts;
 
-            if let Err(e) = sampler_state.storage.record_snapshot(&collected.snapshot) {
-                warn!(error = %e, "failed persisting telemetry snapshot");
-            }
-
-            {
-                let mut latest = sampler_state.latest_snapshot.write().await;
-                *latest = Some(collected.snapshot.clone());
-            }
-
             if sampler_state.tx.receiver_count() > 0 {
-                if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Snapshot {
-                    data: collected.snapshot,
-                }) {
+                if let Some(ev) = BroadcastEvent::from_snapshot(&collected.snapshot) {
                     let _ = sampler_state.tx.send(ev);
                 }
                 for fleet_ev in new_events {
@@ -290,6 +286,22 @@ async fn run_server(
                         let _ = sampler_state.tx.send(ev);
                     }
                 }
+            }
+
+            let storage = sampler_state.storage.clone();
+            let snapshot = collected.snapshot;
+            let persist_res = tokio::task::spawn_blocking(move || {
+                let err = storage.record_snapshot(&snapshot).err();
+                (snapshot, err)
+            })
+            .await;
+
+            if let Ok((snapshot, err)) = persist_res {
+                if let Some(e) = err {
+                    warn!(error = %e, "failed persisting telemetry snapshot");
+                }
+                let mut latest = sampler_state.latest_snapshot.write().await;
+                *latest = Some(snapshot);
             }
         }
     });

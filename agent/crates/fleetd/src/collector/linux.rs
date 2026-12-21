@@ -1,4 +1,4 @@
-use crate::collector::{CollectionResult, OomEvent, PlatformCollector, username_for_uid};
+use crate::collector::{CollectionResult, OomEvent, PlatformCollector, resolve_uid, top_k_by};
 use crate::model::{
     CoreKind, CoreUsage, CpuMetrics, DiskMetrics, DiskVolume, HostInfo, HostSnapshot,
     MemoryMetrics, NetworkInterface, NetworkMetrics, OsKind, PressureLevel, ProcessCpu,
@@ -13,6 +13,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
+
+const MAX_UID_CACHE_ENTRIES: usize = 2048;
+const TOP_PROCESS_LIMIT: usize = 12;
 
 struct PrevProc {
     cpu_jiffies: u64,
@@ -61,9 +64,11 @@ pub struct LinuxCollector {
     prev_total_ticks: Option<CpuTicks>,
     prev_core_ticks: Vec<CpuTicks>,
     prev_procs: HashMap<u32, PrevProc>,
+    uid_cache: HashMap<u32, String>,
     prev_disk_io: HashMap<String, (u64, u64)>,
     prev_if_bytes: HashMap<String, (u64, u64)>,
     prev_proc_net: HashMap<u32, (u64, u64)>,
+    netlink_buf: Vec<u8>,
     last_oom_kill_count: Option<u64>,
 }
 
@@ -93,9 +98,11 @@ impl LinuxCollector {
             prev_total_ticks: None,
             prev_core_ticks: Vec::new(),
             prev_procs: HashMap::new(),
+            uid_cache: HashMap::new(),
             prev_disk_io: HashMap::new(),
             prev_if_bytes: HashMap::new(),
             prev_proc_net: HashMap::new(),
+            netlink_buf: Vec::new(),
             last_oom_kill_count,
         }
     }
@@ -173,22 +180,54 @@ impl LinuxCollector {
     fn collect_processes(
         &mut self,
         dt_secs: f64,
+        collect_net_procs: bool,
     ) -> (
         Vec<ProcessCpu>,
         Vec<ProcessMemory>,
         Vec<ProcessDiskIo>,
-        HashMap<u64, (u32, String, String)>,
+        HashMap<u64, u32>,
+        HashMap<u32, String>,
     ) {
-        let mut next_prev = HashMap::new();
-        let mut uid_cache: HashMap<u32, String> = HashMap::new();
-        let mut cpu_list = Vec::new();
-        let mut mem_list = Vec::new();
-        let mut disk_list = Vec::new();
-        let mut inode_to_proc: HashMap<u64, (u32, String, String)> = HashMap::new();
+        struct CpuCandidate {
+            pid: u32,
+            name: String,
+            cpu_pct: f64,
+            memory_bytes: u64,
+        }
+        struct MemCandidate {
+            pid: u32,
+            name: String,
+            memory_bytes: u64,
+        }
+        struct DiskCandidate {
+            pid: u32,
+            name: String,
+            read_bps: u64,
+            write_bps: u64,
+            total_bps: u64,
+        }
+
+        if self.uid_cache.len() > MAX_UID_CACHE_ENTRIES {
+            self.uid_cache.clear();
+        }
+        let mut next_prev = HashMap::with_capacity(self.prev_procs.len());
+        let mut cpu_candidates = Vec::new();
+        let mut mem_candidates = Vec::new();
+        let mut disk_candidates = Vec::new();
+        let mut inode_to_pid: HashMap<u64, u32> = HashMap::new();
+        let mut socket_pid_names: HashMap<u32, String> = HashMap::new();
 
         let entries = match fs::read_dir("/proc") {
             Ok(e) => e,
-            Err(_) => return (cpu_list, mem_list, disk_list, inode_to_proc),
+            Err(_) => {
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    inode_to_pid,
+                    socket_pid_names,
+                );
+            }
         };
 
         for entry in entries.flatten() {
@@ -208,77 +247,65 @@ impl LinuxCollector {
                 None => continue,
             };
 
-            let uid = read_proc_uid(&proc_dir).unwrap_or(0);
-            let user = uid_cache
-                .entry(uid)
-                .or_insert_with(|| username_for_uid(uid))
-                .clone();
-
             let cpu_jiffies = utime.saturating_add(stime);
             let mem_bytes = rss_pages.saturating_mul(self.page_size);
-            let oom_score = fs::read_to_string(proc_dir.join("oom_score"))
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok());
-
             let (disk_read, disk_write) = read_proc_io(&proc_dir).unwrap_or((0, 0));
 
-            if let Some(prev) = self.prev_procs.get(&pid) {
-                if dt_secs > 0.05 {
-                    let d_jiffies = cpu_jiffies.saturating_sub(prev.cpu_jiffies);
-                    let cpu_secs = d_jiffies as f64 / self.clk_tck;
-                    let cpu_pct = (cpu_secs / dt_secs) * 100.0;
-                    if cpu_pct >= 0.05 {
-                        cpu_list.push(ProcessCpu {
-                            pid,
-                            name: name.clone(),
-                            user: user.clone(),
-                            cpu_pct,
-                            memory_bytes: mem_bytes,
-                        });
-                    }
+            if dt_secs > 0.05
+                && let Some(prev) = self.prev_procs.get(&pid)
+            {
+                let d_jiffies = cpu_jiffies.saturating_sub(prev.cpu_jiffies);
+                let cpu_secs = d_jiffies as f64 / self.clk_tck;
+                let cpu_pct = (cpu_secs / dt_secs) * 100.0;
+                if cpu_pct >= 0.05 {
+                    cpu_candidates.push(CpuCandidate {
+                        pid,
+                        name: name.clone(),
+                        cpu_pct,
+                        memory_bytes: mem_bytes,
+                    });
+                }
 
-                    let r_bps = (disk_read.saturating_sub(prev.disk_read) as f64 / dt_secs) as u64;
-                    let w_bps =
-                        (disk_write.saturating_sub(prev.disk_write) as f64 / dt_secs) as u64;
-                    let total_bps = r_bps.saturating_add(w_bps);
-                    if total_bps > 0 {
-                        disk_list.push(ProcessDiskIo {
-                            pid,
-                            name: name.clone(),
-                            user: user.clone(),
-                            read_bps: r_bps,
-                            write_bps: w_bps,
-                            total_bps,
-                        });
-                    }
+                let r_bps = (disk_read.saturating_sub(prev.disk_read) as f64 / dt_secs) as u64;
+                let w_bps = (disk_write.saturating_sub(prev.disk_write) as f64 / dt_secs) as u64;
+                let total_bps = r_bps.saturating_add(w_bps);
+                if total_bps > 0 {
+                    disk_candidates.push(DiskCandidate {
+                        pid,
+                        name: name.clone(),
+                        read_bps: r_bps,
+                        write_bps: w_bps,
+                        total_bps,
+                    });
                 }
             }
 
             if mem_bytes > 0 {
-                mem_list.push(ProcessMemory {
+                mem_candidates.push(MemCandidate {
                     pid,
                     name: name.clone(),
-                    user: user.clone(),
                     memory_bytes: mem_bytes,
-                    oom_score,
                 });
             }
 
-            // Map open socket inodes to PID for per-process TCP network accounting
-            if let Ok(fd_dir) = fs::read_dir(proc_dir.join("fd")) {
+            // Map open socket inodes to PID only when clients are watching per-process traffic.
+            if collect_net_procs
+                && let Ok(fd_dir) = fs::read_dir(proc_dir.join("fd"))
+            {
+                let mut has_socket = false;
                 for fd in fd_dir.flatten() {
-                    if let Ok(target) = fs::read_link(fd.path()) {
-                        if let Some(s) = target.to_str() {
-                            if let Some(rest) = s.strip_prefix("socket:[") {
-                                if let Some(inode_s) = rest.strip_suffix(']') {
-                                    if let Ok(inode) = inode_s.parse::<u64>() {
-                                        inode_to_proc
-                                            .insert(inode, (pid, name.clone(), user.clone()));
-                                    }
-                                }
-                            }
-                        }
+                    if let Ok(target) = fs::read_link(fd.path())
+                        && let Some(s) = target.to_str()
+                        && let Some(rest) = s.strip_prefix("socket:[")
+                        && let Some(inode_s) = rest.strip_suffix(']')
+                        && let Ok(inode) = inode_s.parse::<u64>()
+                    {
+                        inode_to_pid.insert(inode, pid);
+                        has_socket = true;
                     }
+                }
+                if has_socket {
+                    socket_pid_names.insert(pid, name);
                 }
             }
 
@@ -294,16 +321,72 @@ impl LinuxCollector {
 
         self.prev_procs = next_prev;
 
-        cpu_list.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
-        cpu_list.truncate(12);
+        top_k_by(&mut cpu_candidates, TOP_PROCESS_LIMIT, |a, b| {
+            b.cpu_pct.total_cmp(&a.cpu_pct)
+        });
+        top_k_by(&mut mem_candidates, TOP_PROCESS_LIMIT, |a, b| {
+            b.memory_bytes.cmp(&a.memory_bytes)
+        });
+        top_k_by(&mut disk_candidates, TOP_PROCESS_LIMIT, |a, b| {
+            b.total_bps.cmp(&a.total_bps)
+        });
 
-        mem_list.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
-        mem_list.truncate(12);
+        let mut pid_user_cache: HashMap<u32, String> = HashMap::new();
+        let resolve_proc_user = |pid: u32,
+                                 pid_users: &mut HashMap<u32, String>,
+                                 uid_cache: &mut HashMap<u32, String>|
+         -> String {
+            if let Some(u) = pid_users.get(&pid) {
+                return u.clone();
+            }
+            let proc_dir = Path::new("/proc").join(pid.to_string());
+            let user = read_proc_uid(&proc_dir)
+                .map(|uid| resolve_uid(uid_cache, uid))
+                .unwrap_or_default();
+            pid_users.insert(pid, user.clone());
+            user
+        };
 
-        disk_list.sort_by(|a, b| b.total_bps.cmp(&a.total_bps));
-        disk_list.truncate(12);
+        let cpu_list = cpu_candidates
+            .into_iter()
+            .map(|c| ProcessCpu {
+                user: resolve_proc_user(c.pid, &mut pid_user_cache, &mut self.uid_cache),
+                pid: c.pid,
+                name: c.name,
+                cpu_pct: c.cpu_pct,
+                memory_bytes: c.memory_bytes,
+            })
+            .collect();
 
-        (cpu_list, mem_list, disk_list, inode_to_proc)
+        let mem_list = mem_candidates
+            .into_iter()
+            .map(|c| {
+                let oom_score = fs::read_to_string(format!("/proc/{}/oom_score", c.pid))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok());
+                ProcessMemory {
+                    user: resolve_proc_user(c.pid, &mut pid_user_cache, &mut self.uid_cache),
+                    pid: c.pid,
+                    name: c.name,
+                    memory_bytes: c.memory_bytes,
+                    oom_score,
+                }
+            })
+            .collect();
+
+        let disk_list = disk_candidates
+            .into_iter()
+            .map(|c| ProcessDiskIo {
+                user: resolve_proc_user(c.pid, &mut pid_user_cache, &mut self.uid_cache),
+                pid: c.pid,
+                name: c.name,
+                read_bps: c.read_bps,
+                write_bps: c.write_bps,
+                total_bps: c.total_bps,
+            })
+            .collect();
+
+        (cpu_list, mem_list, disk_list, inode_to_pid, socket_pid_names)
     }
 
     fn collect_memory(&self, top_processes: Vec<ProcessMemory>) -> MemoryMetrics {
@@ -511,7 +594,9 @@ impl LinuxCollector {
     fn collect_network(
         &mut self,
         dt_secs: f64,
-        inode_to_proc: &HashMap<u64, (u32, String, String)>,
+        collect_net_procs: bool,
+        inode_to_pid: &HashMap<u64, u32>,
+        socket_pid_names: &HashMap<u32, String>,
     ) -> NetworkMetrics {
         let dev_bytes = read_linux_net_dev();
         let if_addrs = read_linux_ifaddrs();
@@ -585,7 +670,12 @@ impl LinuxCollector {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
-        let top_processes = self.collect_linux_net_top_processes(dt_secs, inode_to_proc);
+        let top_processes = if collect_net_procs {
+            self.collect_linux_net_top_processes(dt_secs, inode_to_pid, socket_pid_names)
+        } else {
+            self.prev_proc_net.clear();
+            Vec::new()
+        };
 
         NetworkMetrics {
             upload_bps: total_up,
@@ -600,49 +690,63 @@ impl LinuxCollector {
     fn collect_linux_net_top_processes(
         &mut self,
         dt_secs: f64,
-        inode_to_proc: &HashMap<u64, (u32, String, String)>,
+        inode_to_pid: &HashMap<u64, u32>,
+        socket_pid_names: &HashMap<u32, String>,
     ) -> Vec<ProcessNetIo> {
-        let sock_totals = query_inet_diag_tcp_bytes();
-        let mut proc_totals: HashMap<u32, (String, String, u64, u64)> = HashMap::new();
+        if self.netlink_buf.len() < 65536 {
+            self.netlink_buf.resize(65536, 0);
+        }
+        let sock_totals = query_inet_diag_tcp_bytes(&mut self.netlink_buf);
+        let mut proc_totals: HashMap<u32, (u64, u64)> = HashMap::new();
 
         for (inode, (rx, tx)) in sock_totals {
-            if let Some((pid, name, user)) = inode_to_proc.get(&inode) {
-                let entry = proc_totals
-                    .entry(*pid)
-                    .or_insert_with(|| (name.clone(), user.clone(), 0, 0));
-                entry.2 = entry.2.saturating_add(rx);
-                entry.3 = entry.3.saturating_add(tx);
+            if let Some(&pid) = inode_to_pid.get(&inode) {
+                let entry = proc_totals.entry(pid).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(rx);
+                entry.1 = entry.1.saturating_add(tx);
             }
         }
 
         let mut next_prev = HashMap::with_capacity(proc_totals.len());
-        let mut out = Vec::new();
+        let mut candidates: Vec<(u32, u64, u64, u64)> = Vec::new();
 
-        for (pid, (name, user, rx, tx)) in proc_totals {
-            if let Some((prx, ptx)) = self.prev_proc_net.get(&pid) {
-                if dt_secs > 0.05 {
-                    let down_bps = (rx.saturating_sub(*prx) as f64 / dt_secs) as u64;
-                    let up_bps = (tx.saturating_sub(*ptx) as f64 / dt_secs) as u64;
-                    let total_bps = down_bps.saturating_add(up_bps);
-                    if total_bps > 0 {
-                        out.push(ProcessNetIo {
-                            pid,
-                            name,
-                            user,
-                            upload_bps: up_bps,
-                            download_bps: down_bps,
-                            total_bps,
-                        });
-                    }
+        for (pid, (rx, tx)) in proc_totals {
+            if dt_secs > 0.05
+                && let Some((prx, ptx)) = self.prev_proc_net.get(&pid)
+            {
+                let down_bps = (rx.saturating_sub(*prx) as f64 / dt_secs) as u64;
+                let up_bps = (tx.saturating_sub(*ptx) as f64 / dt_secs) as u64;
+                let total_bps = down_bps.saturating_add(up_bps);
+                if total_bps > 0 {
+                    candidates.push((pid, up_bps, down_bps, total_bps));
                 }
             }
             next_prev.insert(pid, (rx, tx));
         }
 
         self.prev_proc_net = next_prev;
-        out.sort_by(|a, b| b.total_bps.cmp(&a.total_bps));
-        out.truncate(12);
-        out
+        top_k_by(&mut candidates, TOP_PROCESS_LIMIT, |a, b| b.3.cmp(&a.3));
+        candidates
+            .into_iter()
+            .map(|(pid, upload_bps, download_bps, total_bps)| {
+                let name = socket_pid_names
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or_else(|| pid.to_string());
+                let proc_dir = Path::new("/proc").join(pid.to_string());
+                let user = read_proc_uid(&proc_dir)
+                    .map(|uid| resolve_uid(&mut self.uid_cache, uid))
+                    .unwrap_or_default();
+                ProcessNetIo {
+                    pid,
+                    name,
+                    user,
+                    upload_bps,
+                    download_bps,
+                    total_bps,
+                }
+            })
+            .collect()
     }
 
     fn detect_oom_events(&mut self) -> Vec<OomEvent> {
@@ -682,7 +786,7 @@ impl PlatformCollector for LinuxCollector {
         self.boot_id.clone()
     }
 
-    fn collect(&mut self) -> CollectionResult {
+    fn collect(&mut self, collect_net_procs: bool) -> CollectionResult {
         let now = Instant::now();
         let dt_secs = self
             .prev_sample_at
@@ -692,10 +796,12 @@ impl PlatformCollector for LinuxCollector {
 
         let (total_pct, user_pct, system_pct, iowait_pct, idle_pct, cores) = self.collect_cpu();
         let load_avg = read_linux_loadavg();
-        let (top_cpu, top_mem, top_disk, inode_to_proc) = self.collect_processes(dt_secs);
+        let (top_cpu, top_mem, top_disk, inode_to_pid, socket_pid_names) =
+            self.collect_processes(dt_secs, collect_net_procs);
         let memory = self.collect_memory(top_mem);
         let disks = self.collect_disks(dt_secs, top_disk);
-        let network = self.collect_network(dt_secs, &inode_to_proc);
+        let network =
+            self.collect_network(dt_secs, collect_net_procs, &inode_to_pid, &socket_pid_names);
         let oom_events = self.detect_oom_events();
 
         let uptime_secs = fs::read_to_string("/proc/uptime")
@@ -770,19 +876,16 @@ fn read_linux_loadavg() -> [f64; 3] {
 fn parse_proc_stat(stat: &str) -> Option<(String, u64, u64, u64)> {
     let l = stat.find('(')?;
     let r = stat.rfind(')')?;
-    if r <= l {
+    if r <= l || r + 2 > stat.len() {
         return None;
     }
     let name = stat[l + 1..r].to_string();
-    let rest: Vec<&str> = stat[r + 2..].split_whitespace().collect();
-    // Fields after ')': index 0 is state (field 3), utime is field 14 (idx 11),
-    // stime is field 15 (idx 12), rss is field 24 (idx 21)
-    if rest.len() < 22 {
-        return None;
-    }
-    let utime = rest[11].parse::<u64>().ok()?;
-    let stime = rest[12].parse::<u64>().ok()?;
-    let rss = rest[21].parse::<i64>().ok()?.max(0) as u64;
+    let mut fields = stat[r + 2..].split_whitespace();
+    // Fields after ')': index 0 is state (field 3), utime is index 11, stime is index 12,
+    // rss is index 21.
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    let rss = fields.nth(8)?.parse::<i64>().ok()?.max(0) as u64;
     Some((name, utime, stime, rss))
 }
 
@@ -978,7 +1081,7 @@ fn read_linux_ifaddrs() -> HashMap<String, (bool, Vec<String>, Vec<String>)> {
 
 /// Minimal Linux `SOCK_DIAG` netlink query returning `(socket_inode -> (bytes_received, bytes_sent))`
 /// from kernel `tcp_info` (available on Linux 4.2+ with zero external crates or eBPF headers).
-fn query_inet_diag_tcp_bytes() -> HashMap<u64, (u64, u64)> {
+fn query_inet_diag_tcp_bytes(buf: &mut [u8]) -> HashMap<u64, (u64, u64)> {
     let mut out = HashMap::new();
     const NETLINK_SOCK_DIAG: i32 = 4;
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
@@ -1067,8 +1170,6 @@ fn query_inet_diag_tcp_bytes() -> HashMap<u64, (u64, u64)> {
             size_of::<libc::timeval>() as libc::socklen_t,
         );
     }
-
-    let mut buf = vec![0_u8; 65536];
 
     for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
         let mut msg: DiagRequest = unsafe { zeroed() };
