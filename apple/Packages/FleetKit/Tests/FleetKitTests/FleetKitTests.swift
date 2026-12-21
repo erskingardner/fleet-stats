@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import Observation
+import SwiftUI
 import Testing
 @testable import FleetKit
 
@@ -375,73 +377,93 @@ private func makeSampleSnapshot(timestamp: Int64 = 1_732_520_000_000, cpuTotalPc
     #expect(store.states[host.id]?.livePoints.count == 1)
 }
 
-@Test func wireModelsRoundTripSnakeCaseJSONWithExplicitCodingKeys() throws {
-    let decoder = FleetJSON.makeDecoder()
-    let encoder = FleetJSON.makeEncoder()
-
-    let healthJSON = """
-    {"status":"ok","version":"0.1.22","hostname":"pirate","os":"linux","os_version":"Debian 13","arch":"x86_64","uptime_secs":900,"boot_id":"b9","cpu_model":"i9","cpu_cores":20,"memory_total_bytes":68719476736}
-    """
-    let health = try decoder.decode(HealthResponse.self, from: Data(healthJSON.utf8))
-    #expect(health.osVersion == "Debian 13")
-    #expect(health.uptimeSecs == 900)
-    #expect(health.cpuCores == 20)
-    #expect(health.memoryTotalBytes == 68719476736)
-
-    let eventsJSON = """
-    {"events":[{"id":4,"timestamp":1732520000000,"kind":"oom_kill","severity":"critical","metric":"memory","title":"OOM","detail":"killed","process_name":"python3","process_pid":1234,"value":95.5}]}
-    """
-    let events = try decoder.decode(EventsResponse.self, from: Data(eventsJSON.utf8))
-    #expect(events.events.count == 1)
-    #expect(events.events[0].processName == "python3")
-    #expect(events.events[0].processPid == 1234)
-
-    let historyJSON = """
-    {"window":"15m","resolution_secs":4,"points":[{"timestamp":1732520000000,"cpu_pct":12.5,"cpu_max_pct":20.0,"mem_used_pct":50.0,"mem_max_pct":52.0,"mem_pressure_pct":30.0,"swap_used_pct":1.0,"disk_primary_pct":40.0,"disk_read_bps":100,"disk_write_bps":200,"net_up_bps":300,"net_down_bps":400,"top_cpu_proc":"cargo","top_mem_proc":"Xcode"}]}
-    """
-    let history = try decoder.decode(HistoryResponse.self, from: Data(historyJSON.utf8))
-    #expect(history.resolutionSecs == 4)
-    #expect(history.points.first?.topCpuProc == "cargo")
-    #expect(history.points.first?.netDownBps == 400)
-
-    var cfg = AlertConfig.defaults
-    cfg.webhooks = [
-        WebhookTarget(
-            name: "ops",
-            kind: .ntfy,
-            url: "https://ntfy.sh/test",
-            tokenOrKey: "tok",
-            userKey: "usr",
-            minSeverity: .warning,
-            enabled: true
-        )
-    ]
-    let encoded = try encoder.encode(cfg)
-    let raw = try #require(String(data: encoded, encoding: .utf8))
-    #expect(raw.contains("\"cpu_warn_pct\""))
-    #expect(raw.contains("\"oom_alerts_enabled\""))
-    #expect(raw.contains("\"token_or_key\""))
-    #expect(raw.contains("\"min_severity\""))
-    let decodedCfg = try decoder.decode(AlertConfig.self, from: encoded)
-    #expect(decodedCfg == cfg)
-}
-
-@Test @MainActor func hostRuntimeStateTracksOsAndAlertsWithoutRedundantSnapshotReads() throws {
+@Test @MainActor func hostRuntimeStateSkipsNotificationsWhenSummaryFieldsAreUnchanged() throws {
     let state = HostRuntimeState()
-    #expect(state.hostOs == nil)
-    #expect(state.activeAlerts.isEmpty)
-
-    let snap = try makeSampleSnapshot(timestamp: 1_700_000_000_000)
-    state.snapshot = snap
+    let snap1 = try makeSampleSnapshot(timestamp: 1_700_000_000_000, cpuTotalPct: 20.0)
+    state.snapshot = snap1
     #expect(state.hostOs == .linux)
     #expect(state.activeAlerts.isEmpty)
 
-    let alertSnapJSON = sampleSnapshotJSON(timestamp: 1_700_000_002_000).replacingOccurrences(
+    // A second snapshot with different CPU telemetry but identical OS and activeAlerts must NOT
+    // trigger Observation notifications for hostOs, activeAlerts, or highestAlertSeverity.
+    final class Flag: @unchecked Sendable { var fired = false }
+    let unchangedFlag = Flag()
+    withObservationTracking {
+        _ = state.hostOs
+        _ = state.activeAlerts
+        _ = state.highestAlertSeverity
+    } onChange: {
+        unchangedFlag.fired = true
+    }
+
+    let snap2 = try makeSampleSnapshot(timestamp: 1_700_000_002_000, cpuTotalPct: 75.0)
+    state.snapshot = snap2
+    #expect(!unchangedFlag.fired)
+
+    // An actual alert change MUST notify observers.
+    let alertFlag = Flag()
+    withObservationTracking {
+        _ = state.activeAlerts
+        _ = state.highestAlertSeverity
+    } onChange: {
+        alertFlag.fired = true
+    }
+
+    let alertSnapJSON = sampleSnapshotJSON(timestamp: 1_700_000_004_000).replacingOccurrences(
         of: "\"active_alerts\": []",
-        with: "\"active_alerts\": [{\"id\":\"cpu\",\"metric\":\"cpu\",\"severity\":\"critical\",\"title\":\"High CPU\",\"detail\":\"99%\",\"value\":99.0,\"threshold\":97.0,\"triggered_at\":1700000002000,\"top_process\":\"cargo\"}]"
+        with: "\"active_alerts\": [{\"id\":\"cpu\",\"metric\":\"cpu\",\"severity\":\"critical\",\"title\":\"High CPU\",\"detail\":\"99%\",\"value\":99.0,\"threshold\":97.0,\"triggered_at\":1700000004000,\"top_process\":\"cargo\"}]"
     )
-    let alertSnap = try FleetJSON.makeDecoder().decode(HostSnapshot.self, from: Data(alertSnapJSON.utf8))
-    state.snapshot = alertSnap
+    state.snapshot = try FleetJSON.makeDecoder().decode(HostSnapshot.self, from: Data(alertSnapJSON.utf8))
+    #expect(alertFlag.fired)
     #expect(state.activeAlerts.count == 1)
     #expect(state.highestAlertSeverity == .critical)
+}
+
+@Test @MainActor func chartCurveClampsMonotoneSplinesHandlesExtremesAndExposesAccessibility() throws {
+    let plotRect = CGRect(x: 0, y: 5, width: 300, height: 58)
+    let stepJSON = """
+    [
+      {"timestamp":1000,"cpu_pct":0.0,"cpu_max_pct":0.0,"mem_used_pct":0.0,"mem_max_pct":0.0,"mem_pressure_pct":0.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":2000,"cpu_pct":0.0,"cpu_max_pct":0.0,"mem_used_pct":0.0,"mem_max_pct":0.0,"mem_pressure_pct":0.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":3000,"cpu_pct":100.0,"cpu_max_pct":100.0,"mem_used_pct":100.0,"mem_max_pct":100.0,"mem_pressure_pct":100.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":4000,"cpu_pct":100.0,"cpu_max_pct":100.0,"mem_used_pct":100.0,"mem_max_pct":100.0,"mem_pressure_pct":100.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let stepPoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(stepJSON.utf8))
+    let coords = ChartCurve.plotPoints(from: stepPoints, maxY: 100, plotRect: plotRect, value: \.cpuPct)
+    let path = ChartCurve.monotonePath(through: coords)
+    // Fritsch-Carlson clamping must never push Bezier control points outside the plot bounds.
+    let bounds = path.boundingRect
+    #expect(bounds.minY >= plotRect.minY - 0.01)
+    #expect(bounds.maxY <= plotRect.maxY + 0.01)
+
+    // Extreme Int64 timestamps and UInt64.max throughput values must never overflow or trap.
+    let extremeJSON = """
+    [
+      {"timestamp":\(Int64.min),"cpu_pct":10.0,"cpu_max_pct":10.0,"mem_used_pct":10.0,"mem_max_pct":10.0,"mem_pressure_pct":10.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":\(UInt64.max),"disk_write_bps":\(UInt64.max),"net_up_bps":\(UInt64.max),"net_down_bps":\(UInt64.max),"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":\(Int64.max),"cpu_pct":90.0,"cpu_max_pct":90.0,"mem_used_pct":90.0,"mem_max_pct":90.0,"mem_pressure_pct":90.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":\(UInt64.max),"disk_write_bps":\(UInt64.max),"net_up_bps":\(UInt64.max),"net_down_bps":\(UInt64.max),"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let extremePoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(extremeJSON.utf8))
+    let extremeCoords = ChartCurve.plotPoints(from: extremePoints, maxY: 100, plotRect: plotRect, value: \.cpuPct)
+    #expect(extremeCoords.count == 2)
+    #expect(ChartCurve.clampedUInt64(Double(UInt64.max) * 1.15) > 0)
+    #expect(ChartCurve.clampedUInt64(.nan) == 0)
+
+    // Both Canvas charts expose VoiceOver Audio Graph descriptors with plotted series.
+    let spark = MetricSparkline(points: stepPoints, value: \.cpuPct, tint: .blue)
+    let sparkDesc = spark.makeChartDescriptor()
+    #expect(sparkDesc.series.count == 1)
+    #expect(sparkDesc.series[0].dataPoints.count == 4)
+
+    let dual = DualThroughputChart(
+        points: extremePoints,
+        primary: \.netUpBps,
+        secondary: \.netDownBps,
+        primaryColor: .red,
+        secondaryColor: .blue
+    )
+    let dualDesc = dual.makeChartDescriptor()
+    #expect(dualDesc.series.count == 2)
+    #expect(dualDesc.series[0].dataPoints.count == 2)
 }

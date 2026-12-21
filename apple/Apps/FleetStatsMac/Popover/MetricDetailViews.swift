@@ -367,15 +367,16 @@ struct SSDDetailView: View {
                     .foregroundStyle(vol.usedPct >= 85 ? barColor : .primary)
             }
 
-            Canvas { ctx, size in
-                let fillWidth = max(2, size.width * min(1, max(0, vol.usedPct) / 100.0))
-                ctx.fill(
-                    Path(roundedRect: CGRect(x: 0, y: 0, width: fillWidth, height: size.height), cornerRadius: 3),
-                    with: .color(barColor)
-                )
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.secondary.opacity(0.16))
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(barColor)
+                        .frame(width: max(2, geo.size.width * min(1, vol.usedPct / 100.0)))
+                }
             }
             .frame(height: 6)
-            .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 3))
 
             HStack {
                 Text("\(ByteFormatters.diskBytes(vol.usedBytes)) / \(ByteFormatters.diskBytes(vol.totalBytes)) (\(ByteFormatters.diskBytes(vol.freeBytes)) free)")

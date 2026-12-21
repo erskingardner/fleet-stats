@@ -1,33 +1,35 @@
 import SwiftUI
 
 /// Lightweight Fritsch-Carlson monotone cubic spline builder for SwiftUI `Canvas` charts.
-/// Matches Swift Charts' `.interpolationMethod(.monotone)` without overshooting `[minY, maxY]`
+/// Matches Swift Charts' `.interpolationMethod(.monotone)` without overshooting `[0, maxY]`
 /// while avoiding Swift Charts' ~45x per-frame layout overhead and framework memory footprint.
-private enum ChartCurve {
+enum ChartCurve {
+    static func clampedUInt64(_ value: Double) -> UInt64 {
+        guard value.isFinite, value > 0 else { return 0 }
+        let maxSafe = Double(UInt64.max).nextDown
+        return UInt64(min(value, maxSafe))
+    }
+
     static func plotPoints(
         from points: [HistoryPoint],
         maxY: Double,
         plotRect: CGRect,
         value: (HistoryPoint) -> Double
     ) -> [CGPoint] {
-        guard !points.isEmpty else { return [] }
+        guard points.count >= 2 else { return [] }
         let safeMax = max(maxY, 1e-9)
-        let firstTs = points.first!.timestamp
-        let lastTs = points.last!.timestamp
-        let tsSpan = Double(lastTs - firstTs)
+        let firstTs = Double(points.first!.timestamp)
+        let lastTs = Double(points.last!.timestamp)
+        let tsSpan = lastTs - firstTs
 
         var coords: [CGPoint] = []
         coords.reserveCapacity(points.count)
         for (i, pt) in points.enumerated() {
-            let xFrac: CGFloat
-            if tsSpan > 0 {
-                xFrac = CGFloat(Double(pt.timestamp - firstTs) / tsSpan)
-            } else if points.count > 1 {
-                xFrac = CGFloat(i) / CGFloat(points.count - 1)
-            } else {
-                xFrac = 1.0
-            }
-            let clampedVal = min(max(value(pt), 0), safeMax)
+            let xFrac: CGFloat = tsSpan > 0
+                ? CGFloat((Double(pt.timestamp) - firstTs) / tsSpan)
+                : CGFloat(i) / CGFloat(points.count - 1)
+            let rawVal = value(pt)
+            let clampedVal = rawVal.isFinite ? min(max(rawVal, 0), safeMax) : 0
             let yFrac = CGFloat(clampedVal / safeMax)
             let x = plotRect.minX + plotRect.width * xFrac
             let y = plotRect.maxY - plotRect.height * yFrac
@@ -38,12 +40,9 @@ private enum ChartCurve {
 
     static func monotonePath(through pts: [CGPoint]) -> Path {
         var path = Path()
-        guard let first = pts.first else { return path }
-        path.move(to: first)
+        guard pts.count >= 2 else { return path }
+        path.move(to: pts[0])
         let n = pts.count
-        if n == 1 {
-            return path
-        }
         if n == 2 {
             path.addLine(to: pts[1])
             return path
@@ -102,19 +101,15 @@ private enum ChartCurve {
     }
 
     static func closedAreaPath(from line: Path, pts: [CGPoint], baselineY: CGFloat) -> Path {
-        guard let first = pts.first, let last = pts.last, pts.count >= 2 else { return Path() }
         var area = line
-        area.addLine(to: CGPoint(x: last.x, y: baselineY))
-        area.addLine(to: CGPoint(x: first.x, y: baselineY))
+        area.addLine(to: CGPoint(x: pts[pts.count - 1].x, y: baselineY))
+        area.addLine(to: CGPoint(x: pts[0].x, y: baselineY))
         area.closeSubpath()
         return area
     }
 
-    static func drawGrid(
-        in ctx: inout GraphicsContext,
-        plotRect: CGRect,
-        gridColor: Color = Color.secondary.opacity(0.22)
-    ) {
+    static func drawGrid(in ctx: inout GraphicsContext, plotRect: CGRect) {
+        let gridColor = Color.secondary.opacity(0.22)
         let style = StrokeStyle(lineWidth: 0.5, dash: [2, 2])
         for frac in [CGFloat(0.0), CGFloat(0.5), CGFloat(1.0)] {
             let y = plotRect.minY + plotRect.height * frac
@@ -124,17 +119,30 @@ private enum ChartCurve {
             ctx.stroke(line, with: .color(gridColor), style: style)
         }
     }
+
+    static func timeAxisDescriptor(for points: [HistoryPoint]) -> AXNumericDataAxisDescriptor {
+        let firstSec = Double(points.first?.timestamp ?? 0) / 1000.0
+        let lastSec = Double(points.last?.timestamp ?? 0) / 1000.0
+        let upper = lastSec > firstSec ? lastSec : firstSec + 1.0
+        return AXNumericDataAxisDescriptor(
+            title: "Time",
+            range: firstSec...upper,
+            gridlinePositions: []
+        ) { sec in
+            Date(timeIntervalSince1970: sec).formatted(date: .omitted, time: .shortened)
+        }
+    }
 }
 
-public struct MetricSparkline: View {
+public struct MetricSparkline: View, AXChartDescriptorRepresentable {
     public let points: [HistoryPoint]
-    public let valueKeyPath: KeyPath<HistoryPoint, Double>
+    public let valueKeyPath: KeyPath<HistoryPoint, Double> & Sendable
     public let tint: Color
     public var maxY: Double = 100
 
     public init(
         points: [HistoryPoint],
-        value: KeyPath<HistoryPoint, Double>,
+        value: KeyPath<HistoryPoint, Double> & Sendable,
         tint: Color,
         maxY: Double = 100
     ) {
@@ -142,6 +150,39 @@ public struct MetricSparkline: View {
         self.valueKeyPath = value
         self.tint = tint
         self.maxY = maxY
+    }
+
+    nonisolated public func makeChartDescriptor() -> AXChartDescriptor {
+        let safeMax = max(maxY, 1)
+        let xAxis = ChartCurve.timeAxisDescriptor(for: points)
+        let yAxis = AXNumericDataAxisDescriptor(
+            title: "Percentage",
+            range: 0...safeMax,
+            gridlinePositions: [0, safeMax / 2, safeMax]
+        ) { val in
+            ByteFormatters.percent(val)
+        }
+        let dataPoints = points.map { pt in
+            let v = pt[keyPath: valueKeyPath]
+            return AXDataPoint(
+                x: Double(pt.timestamp) / 1000.0,
+                y: v.isFinite ? v : 0
+            )
+        }
+        let series = AXDataSeriesDescriptor(
+            name: "Usage",
+            isContinuous: true,
+            dataPoints: dataPoints
+        )
+        let latest = points.last.map { ByteFormatters.percent($0[keyPath: valueKeyPath]) } ?? "No data"
+        return AXChartDescriptor(
+            title: "Utilization History",
+            summary: "Latest value \(latest) across \(points.count) samples",
+            xAxis: xAxis,
+            yAxis: yAxis,
+            additionalAxes: [],
+            series: [series]
+        )
     }
 
     public var body: some View {
@@ -184,20 +225,23 @@ public struct MetricSparkline: View {
             .frame(width: 28, alignment: .leading)
         }
         .frame(height: 68)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Utilization History Chart")
+        .accessibilityChartDescriptor(self)
     }
 }
 
-public struct DualThroughputChart: View {
+public struct DualThroughputChart: View, AXChartDescriptorRepresentable {
     public let points: [HistoryPoint]
-    public let primaryValue: KeyPath<HistoryPoint, UInt64>
-    public let secondaryValue: KeyPath<HistoryPoint, UInt64>
+    public let primaryValue: KeyPath<HistoryPoint, UInt64> & Sendable
+    public let secondaryValue: KeyPath<HistoryPoint, UInt64> & Sendable
     public let primaryColor: Color
     public let secondaryColor: Color
 
     public init(
         points: [HistoryPoint],
-        primary: KeyPath<HistoryPoint, UInt64>,
-        secondary: KeyPath<HistoryPoint, UInt64>,
+        primary: KeyPath<HistoryPoint, UInt64> & Sendable,
+        secondary: KeyPath<HistoryPoint, UInt64> & Sendable,
         primaryColor: Color,
         secondaryColor: Color
     ) {
@@ -208,11 +252,47 @@ public struct DualThroughputChart: View {
         self.secondaryColor = secondaryColor
     }
 
-    private var maxRate: Double {
+    nonisolated private var maxRate: Double {
         let maxVal = points.reduce(UInt64(1024)) { acc, pt in
             max(acc, max(pt[keyPath: primaryValue], pt[keyPath: secondaryValue]))
         }
         return Double(maxVal) * 1.15
+    }
+
+    nonisolated public func makeChartDescriptor() -> AXChartDescriptor {
+        let ceiling = maxRate
+        let xAxis = ChartCurve.timeAxisDescriptor(for: points)
+        let yAxis = AXNumericDataAxisDescriptor(
+            title: "Throughput",
+            range: 0...ceiling,
+            gridlinePositions: [0, ceiling / 2, ceiling]
+        ) { val in
+            ByteFormatters.compactMenuRate(ChartCurve.clampedUInt64(val))
+        }
+        let primarySeries = AXDataSeriesDescriptor(
+            name: "Outbound",
+            isContinuous: true,
+            dataPoints: points.map {
+                AXDataPoint(x: Double($0.timestamp) / 1000.0, y: Double($0[keyPath: primaryValue]))
+            }
+        )
+        let secondarySeries = AXDataSeriesDescriptor(
+            name: "Inbound",
+            isContinuous: true,
+            dataPoints: points.map {
+                AXDataPoint(x: Double($0.timestamp) / 1000.0, y: Double($0[keyPath: secondaryValue]))
+            }
+        )
+        let latestPrimary = ByteFormatters.compactMenuRate(points.last?[keyPath: primaryValue] ?? 0)
+        let latestSecondary = ByteFormatters.compactMenuRate(points.last?[keyPath: secondaryValue] ?? 0)
+        return AXChartDescriptor(
+            title: "Throughput History",
+            summary: "Latest outbound \(latestPrimary), inbound \(latestSecondary) across \(points.count) samples",
+            xAxis: xAxis,
+            yAxis: yAxis,
+            additionalAxes: [],
+            series: [secondarySeries, primarySeries]
+        )
     }
 
     public var body: some View {
@@ -255,9 +335,9 @@ public struct DualThroughputChart: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                Text(ByteFormatters.compactMenuRate(UInt64(max(0, ceiling))))
+                Text(ByteFormatters.compactMenuRate(ChartCurve.clampedUInt64(ceiling)))
                 Spacer(minLength: 0)
-                Text(ByteFormatters.compactMenuRate(UInt64(max(0, ceiling / 2))))
+                Text(ByteFormatters.compactMenuRate(ChartCurve.clampedUInt64(ceiling / 2)))
                 Spacer(minLength: 0)
                 Text("0 B/s")
             }
@@ -267,6 +347,9 @@ public struct DualThroughputChart: View {
             .fixedSize(horizontal: true, vertical: false)
         }
         .frame(height: 68)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Throughput History Chart")
+        .accessibilityChartDescriptor(self)
     }
 }
 
@@ -279,27 +362,29 @@ public struct MemoryBreakdownBar: View {
 
     public var body: some View {
         let total = max(Double(memory.totalBytes), 1)
-        let fractions: [(Double, Color)] = [
-            (Double(memory.appBytes) / total, .blue),
-            (Double(memory.wiredBytes) / total, .orange),
-            (Double(memory.compressedBytes) / total, .purple),
-            (Double(memory.cachedBytes) / total, .teal.opacity(0.6))
-        ]
-        Canvas { ctx, size in
-            var x: CGFloat = 0
-            for (fraction, color) in fractions {
-                let w = max(0, size.width * min(1, fraction))
-                guard w >= 1 else { continue }
-                let clampedW = min(w, max(0, size.width - x))
-                if clampedW > 0 {
-                    ctx.fill(Path(CGRect(x: x, y: 0, width: clampedW, height: size.height)), with: .color(color))
-                    x += clampedW + 1
-                }
+        GeometryReader { geo in
+            HStack(spacing: 1) {
+                segment(Double(memory.appBytes) / total, color: .blue, width: geo.size.width)
+                segment(Double(memory.wiredBytes) / total, color: .orange, width: geo.size.width)
+                segment(Double(memory.compressedBytes) / total, color: .purple, width: geo.size.width)
+                segment(Double(memory.cachedBytes) / total, color: .teal.opacity(0.6), width: geo.size.width)
+                Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.16))
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         }
         .frame(height: 10)
-        .background(Color.secondary.opacity(0.16))
-        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func segment(_ fraction: Double, color: Color, width: CGFloat) -> some View {
+        let w = max(0, width * min(1, fraction))
+        if w >= 1 {
+            Rectangle()
+                .fill(color)
+                .frame(width: w)
+        }
     }
 }
 

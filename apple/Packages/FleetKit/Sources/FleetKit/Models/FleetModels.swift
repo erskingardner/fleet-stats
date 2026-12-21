@@ -54,16 +54,6 @@ public struct HealthResponse: Codable, Sendable {
     public let cpuModel: String
     public let cpuCores: Int
     public let memoryTotalBytes: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case status, version, hostname, os, arch
-        case osVersion = "os_version"
-        case uptimeSecs = "uptime_secs"
-        case bootId = "boot_id"
-        case cpuModel = "cpu_model"
-        case cpuCores = "cpu_cores"
-        case memoryTotalBytes = "memory_total_bytes"
-    }
 }
 
 public struct HostInfo: Codable, Sendable, Equatable {
@@ -74,14 +64,6 @@ public struct HostInfo: Codable, Sendable, Equatable {
     public let uptimeSecs: UInt64
     public let bootId: String
     public let cpuModel: String
-
-    private enum CodingKeys: String, CodingKey {
-        case hostname, os, arch
-        case osVersion = "os_version"
-        case uptimeSecs = "uptime_secs"
-        case bootId = "boot_id"
-        case cpuModel = "cpu_model"
-    }
 }
 
 public struct HostSnapshot: Codable, Sendable {
@@ -92,11 +74,6 @@ public struct HostSnapshot: Codable, Sendable {
     public let disks: DiskMetrics
     public let network: NetworkMetrics
     public let activeAlerts: [ActiveAlert]
-
-    private enum CodingKeys: String, CodingKey {
-        case timestamp, host, cpu, memory, disks, network
-        case activeAlerts = "active_alerts"
-    }
 }
 
 public struct CpuMetrics: Codable, Sendable {
@@ -108,17 +85,6 @@ public struct CpuMetrics: Codable, Sendable {
     public let loadAvg: [Double]
     public let cores: [CoreUsage]
     public let topProcesses: [ProcessCpu]
-
-    private enum CodingKeys: String, CodingKey {
-        case cores
-        case totalPct = "total_pct"
-        case userPct = "user_pct"
-        case systemPct = "system_pct"
-        case iowaitPct = "iowait_pct"
-        case idlePct = "idle_pct"
-        case loadAvg = "load_avg"
-        case topProcesses = "top_processes"
-    }
 }
 
 public struct CoreUsage: Codable, Sendable, Identifiable {
@@ -126,11 +92,6 @@ public struct CoreUsage: Codable, Sendable, Identifiable {
     public let index: Int
     public let usagePct: Double
     public let kind: CoreKind
-
-    private enum CodingKeys: String, CodingKey {
-        case index, kind
-        case usagePct = "usage_pct"
-    }
 }
 
 public struct ProcessCpu: Codable, Sendable, Identifiable {
@@ -140,12 +101,6 @@ public struct ProcessCpu: Codable, Sendable, Identifiable {
     public let user: String
     public let cpuPct: Double
     public let memoryBytes: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case pid, name, user
-        case cpuPct = "cpu_pct"
-        case memoryBytes = "memory_bytes"
-    }
 }
 
 public struct MemoryMetrics: Codable, Sendable {
@@ -164,24 +119,6 @@ public struct MemoryMetrics: Codable, Sendable {
     public let psiSomeAvg10: Double?
     public let psiFullAvg10: Double?
     public let topProcesses: [ProcessMemory]
-
-    private enum CodingKeys: String, CodingKey {
-        case totalBytes = "total_bytes"
-        case usedBytes = "used_bytes"
-        case usedPct = "used_pct"
-        case appBytes = "app_bytes"
-        case wiredBytes = "wired_bytes"
-        case compressedBytes = "compressed_bytes"
-        case cachedBytes = "cached_bytes"
-        case freeBytes = "free_bytes"
-        case swapUsedBytes = "swap_used_bytes"
-        case swapTotalBytes = "swap_total_bytes"
-        case pressureLevel = "pressure_level"
-        case pressurePct = "pressure_pct"
-        case psiSomeAvg10 = "psi_some_avg10"
-        case psiFullAvg10 = "psi_full_avg10"
-        case topProcesses = "top_processes"
-    }
 }
 
 public struct ProcessMemory: Codable, Sendable, Identifiable {
@@ -191,12 +128,6 @@ public struct ProcessMemory: Codable, Sendable, Identifiable {
     public let user: String
     public let memoryBytes: UInt64
     public let oomScore: Int32?
-
-    private enum CodingKeys: String, CodingKey {
-        case pid, name, user
-        case memoryBytes = "memory_bytes"
-        case oomScore = "oom_score"
-    }
 }
 
 public struct DiskMetrics: Codable, Sendable {
@@ -205,14 +136,6 @@ public struct DiskMetrics: Codable, Sendable {
     public let totalWriteBps: UInt64
     public let volumes: [DiskVolume]
     public let topProcesses: [ProcessDiskIo]
-
-    private enum CodingKeys: String, CodingKey {
-        case volumes
-        case primaryUsedPct = "primary_used_pct"
-        case totalReadBps = "total_read_bps"
-        case totalWriteBps = "total_write_bps"
-        case topProcesses = "top_processes"
-    }
 }
 
 public struct DiskVolume: Codable, Sendable, Identifiable {
@@ -228,19 +151,6 @@ public struct DiskVolume: Codable, Sendable, Identifiable {
     public let usedPct: Double
     public let readBps: UInt64
     public let writeBps: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case id, name, filesystem
-        case mountPoint = "mount_point"
-        case isExternal = "is_external"
-        case isPrimary = "is_primary"
-        case totalBytes = "total_bytes"
-        case usedBytes = "used_bytes"
-        case freeBytes = "free_bytes"
-        case usedPct = "used_pct"
-        case readBps = "read_bps"
-        case writeBps = "write_bps"
-    }
 }
 
 public struct ProcessDiskIo: Codable, Sendable, Identifiable {
@@ -251,13 +161,6 @@ public struct ProcessDiskIo: Codable, Sendable, Identifiable {
     public let readBps: UInt64
     public let writeBps: UInt64
     public let totalBps: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case pid, name, user
-        case readBps = "read_bps"
-        case writeBps = "write_bps"
-        case totalBps = "total_bps"
-    }
 }
 
 public struct NetworkMetrics: Codable, Sendable {
@@ -265,13 +168,6 @@ public struct NetworkMetrics: Codable, Sendable {
     public let downloadBps: UInt64
     public let interfaces: [NetworkInterface]
     public let topProcesses: [ProcessNetIo]
-
-    private enum CodingKeys: String, CodingKey {
-        case interfaces
-        case uploadBps = "upload_bps"
-        case downloadBps = "download_bps"
-        case topProcesses = "top_processes"
-    }
 }
 
 public struct NetworkInterface: Codable, Sendable, Identifiable {
@@ -284,15 +180,6 @@ public struct NetworkInterface: Codable, Sendable, Identifiable {
     public let ipv6: [String]
     public let uploadBps: UInt64
     public let downloadBps: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case name, ipv4, ipv6
-        case displayName = "display_name"
-        case isUp = "is_up"
-        case isPhysical = "is_physical"
-        case uploadBps = "upload_bps"
-        case downloadBps = "download_bps"
-    }
 }
 
 public struct ProcessNetIo: Codable, Sendable, Identifiable {
@@ -303,13 +190,6 @@ public struct ProcessNetIo: Codable, Sendable, Identifiable {
     public let uploadBps: UInt64
     public let downloadBps: UInt64
     public let totalBps: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case pid, name, user
-        case uploadBps = "upload_bps"
-        case downloadBps = "download_bps"
-        case totalBps = "total_bps"
-    }
 }
 
 public struct ActiveAlert: Codable, Sendable, Identifiable, Equatable {
@@ -322,23 +202,12 @@ public struct ActiveAlert: Codable, Sendable, Identifiable, Equatable {
     public let threshold: Double
     public let triggeredAt: Int64
     public let topProcess: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case id, metric, severity, title, detail, value, threshold
-        case triggeredAt = "triggered_at"
-        case topProcess = "top_process"
-    }
 }
 
 public struct HistoryResponse: Codable, Sendable {
     public let window: String
     public let resolutionSecs: UInt64
     public let points: [HistoryPoint]
-
-    private enum CodingKeys: String, CodingKey {
-        case window, points
-        case resolutionSecs = "resolution_secs"
-    }
 }
 
 public struct HistoryPoint: Codable, Sendable, Identifiable {
@@ -357,23 +226,6 @@ public struct HistoryPoint: Codable, Sendable, Identifiable {
     public let netDownBps: UInt64
     public let topCpuProc: String?
     public let topMemProc: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case timestamp
-        case cpuPct = "cpu_pct"
-        case cpuMaxPct = "cpu_max_pct"
-        case memUsedPct = "mem_used_pct"
-        case memMaxPct = "mem_max_pct"
-        case memPressurePct = "mem_pressure_pct"
-        case swapUsedPct = "swap_used_pct"
-        case diskPrimaryPct = "disk_primary_pct"
-        case diskReadBps = "disk_read_bps"
-        case diskWriteBps = "disk_write_bps"
-        case netUpBps = "net_up_bps"
-        case netDownBps = "net_down_bps"
-        case topCpuProc = "top_cpu_proc"
-        case topMemProc = "top_mem_proc"
-    }
 
     public var date: Date {
         Date(timeIntervalSince1970: Double(timestamp) / 1000.0)
@@ -412,12 +264,6 @@ public struct FleetEvent: Codable, Sendable, Identifiable, Equatable {
     public let processPid: UInt32?
     public let value: Double?
 
-    private enum CodingKeys: String, CodingKey {
-        case id, timestamp, kind, severity, metric, title, detail, value
-        case processName = "process_name"
-        case processPid = "process_pid"
-    }
-
     public var date: Date {
         Date(timeIntervalSince1970: Double(timestamp) / 1000.0)
     }
@@ -454,13 +300,6 @@ public struct WebhookTarget: Codable, Sendable, Identifiable, Equatable {
     public var minSeverity: AlertSeverity
     public var enabled: Bool
 
-    private enum CodingKeys: String, CodingKey {
-        case name, kind, url, enabled
-        case tokenOrKey = "token_or_key"
-        case userKey = "user_key"
-        case minSeverity = "min_severity"
-    }
-
     public init(
         name: String,
         kind: WebhookKind,
@@ -492,20 +331,6 @@ public struct AlertConfig: Codable, Sendable, Equatable {
     public var oomAlertsEnabled: Bool
     public var cooldownSecs: UInt64
     public var webhooks: [WebhookTarget]
-
-    private enum CodingKeys: String, CodingKey {
-        case webhooks
-        case cpuWarnPct = "cpu_warn_pct"
-        case cpuCritPct = "cpu_crit_pct"
-        case cpuDurationSecs = "cpu_duration_secs"
-        case memWarnPct = "mem_warn_pct"
-        case memCritPct = "mem_crit_pct"
-        case memDurationSecs = "mem_duration_secs"
-        case diskWarnPct = "disk_warn_pct"
-        case diskCritPct = "disk_crit_pct"
-        case oomAlertsEnabled = "oom_alerts_enabled"
-        case cooldownSecs = "cooldown_secs"
-    }
 
     public static let defaults = AlertConfig(
         cpuWarnPct: 90,
@@ -656,13 +481,15 @@ public struct FleetIncidentItem: Identifiable, Sendable {
 }
 
 public enum FleetJSON {
-    /// Wire models define explicit snake_case `CodingKeys`, avoiding Foundation's
-    /// `convertFromSnakeCase` runtime string splitting on every streamed snapshot.
     public static func makeDecoder() -> JSONDecoder {
-        JSONDecoder()
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
     }
 
     public static func makeEncoder() -> JSONEncoder {
-        JSONEncoder()
+        let e = JSONEncoder()
+        e.keyEncodingStrategy = .convertToSnakeCase
+        return e
     }
 }
