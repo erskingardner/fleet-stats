@@ -242,6 +242,7 @@ async fn run_server(
     let sampler_state = state.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let collector = Arc::new(std::sync::Mutex::new(platform_collector));
 
         loop {

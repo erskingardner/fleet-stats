@@ -7,12 +7,12 @@ use crate::model::{
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_void};
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::mem::{size_of, zeroed};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // Mach / Libproc / IOKit FFI
 const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
@@ -212,6 +212,7 @@ struct IfMibData {
 unsafe extern "C" {
     fn mach_host_self() -> u32;
     fn mach_task_self() -> u32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     fn host_processor_info(
         host: u32,
@@ -285,14 +286,9 @@ unsafe extern "C" {
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
-
-#[derive(Default, Clone)]
-struct NettopSample {
-    name: String,
-    bytes_in: u64,
-    bytes_out: u64,
-    updated_at: Option<Instant>,
-}
+const NETTOP_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const NETTOP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_UID_CACHE_ENTRIES: usize = 2048;
 
 struct PrevProc {
     cpu_ns: u64,
@@ -311,13 +307,27 @@ pub struct MacosCollector {
     perf_cores: Option<usize>,
     eff_cores: Option<usize>,
     timebase: MachTimebaseInfo,
+    host_port: u32,
 
     prev_sample_at: Option<Instant>,
     prev_core_ticks: Vec<[u32; CPU_STATE_MAX]>,
     prev_procs: HashMap<u32, PrevProc>,
+    uid_cache: HashMap<u32, String>,
     prev_disk_io: HashMap<String, (u64, u64)>,
     prev_if_bytes: HashMap<String, (u64, u64)>,
-    nettop_rates: Arc<Mutex<HashMap<u32, NettopSample>>>,
+    last_nettop_at: Option<Instant>,
+    prev_nettop: HashMap<u32, (u64, u64)>,
+    cached_nettop_top: Vec<ProcessNetIo>,
+}
+
+impl Drop for MacosCollector {
+    fn drop(&mut self) {
+        if self.host_port != 0 {
+            unsafe {
+                mach_port_deallocate(mach_task_self(), self.host_port);
+            }
+        }
+    }
 }
 
 impl MacosCollector {
@@ -341,9 +351,7 @@ impl MacosCollector {
         if timebase.denom == 0 {
             timebase.denom = 1;
         }
-
-        let nettop_rates = Arc::new(Mutex::new(HashMap::new()));
-        spawn_nettop_reader(nettop_rates.clone());
+        let host_port = unsafe { mach_host_self() };
 
         Self {
             hostname,
@@ -356,17 +364,21 @@ impl MacosCollector {
             perf_cores,
             eff_cores,
             timebase,
+            host_port,
             prev_sample_at: None,
             prev_core_ticks: Vec::new(),
             prev_procs: HashMap::new(),
+            uid_cache: HashMap::new(),
             prev_disk_io: HashMap::new(),
             prev_if_bytes: HashMap::new(),
-            nettop_rates,
+            last_nettop_at: None,
+            prev_nettop: HashMap::new(),
+            cached_nettop_top: Vec::new(),
         }
     }
 
     fn collect_cpu_cores(&mut self) -> (f64, f64, f64, f64, Vec<CoreUsage>) {
-        let current = read_cpu_ticks();
+        let current = read_cpu_ticks(self.host_port);
         if current.is_empty() {
             return (0.0, 0.0, 0.0, 100.0, Vec::new());
         }
@@ -440,7 +452,9 @@ impl MacosCollector {
     ) -> (Vec<ProcessCpu>, Vec<ProcessMemory>, Vec<ProcessDiskIo>) {
         let pids = list_all_pids();
         let mut next_prev: HashMap<u32, PrevProc> = HashMap::with_capacity(pids.len());
-        let mut uid_cache: HashMap<u32, String> = HashMap::new();
+        if self.uid_cache.len() > MAX_UID_CACHE_ENTRIES {
+            self.uid_cache.clear();
+        }
 
         let mut cpu_list = Vec::new();
         let mut mem_list = Vec::new();
@@ -464,10 +478,11 @@ impl MacosCollector {
                 continue;
             }
             let name = extract_proc_name(&bsd);
-            if name.is_empty() || name == "nettop" {
+            if name.is_empty() {
                 continue;
             }
-            let user = uid_cache
+            let user = self
+                .uid_cache
                 .entry(bsd.pbi_uid)
                 .or_insert_with(|| username_for_uid(bsd.pbi_uid))
                 .clone();
@@ -589,7 +604,7 @@ impl MacosCollector {
         let mut count = (size_of::<VmStatistics64>() / size_of::<u32>()) as u32;
         let kr = unsafe {
             host_statistics64(
-                mach_host_self(),
+                self.host_port,
                 HOST_VM_INFO64,
                 &mut vm as *mut _ as *mut i32,
                 &mut count,
@@ -929,8 +944,8 @@ impl MacosCollector {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
-        // Read recent nettop per-process rates
-        let top_processes = self.read_nettop_top_processes();
+        // Sample per-process network rates via periodic one-shot nettop
+        let top_processes = self.collect_nettop_top_processes();
 
         NetworkMetrics {
             upload_bps: total_up,
@@ -940,34 +955,33 @@ impl MacosCollector {
         }
     }
 
-    fn read_nettop_top_processes(&self) -> Vec<ProcessNetIo> {
+    fn collect_nettop_top_processes(&mut self) -> Vec<ProcessNetIo> {
         let now = Instant::now();
-        let mut out = Vec::new();
-        if let Ok(mut guard) = self.nettop_rates.lock() {
-            // Retain only fresh samples from the last 10 seconds
-            guard.retain(|_, v| {
-                v.updated_at
-                    .map(|t| now.duration_since(t).as_secs() <= 10)
-                    .unwrap_or(false)
-            });
-            for (pid, sample) in guard.iter() {
-                let total = sample.bytes_in.saturating_add(sample.bytes_out);
-                if total == 0 {
-                    continue;
-                }
-                out.push(ProcessNetIo {
-                    pid: *pid,
-                    name: sample.name.clone(),
-                    user: String::new(),
-                    upload_bps: sample.bytes_out,
-                    download_bps: sample.bytes_in,
-                    total_bps: total,
-                });
-            }
+        if let Some(last) = self.last_nettop_at
+            && now.duration_since(last) < NETTOP_POLL_INTERVAL
+        {
+            return self.cached_nettop_top.clone();
         }
-        out.sort_by(|a, b| b.total_bps.cmp(&a.total_bps));
-        out.truncate(12);
-        out
+
+        let Some(raw) = run_nettop_once(NETTOP_TIMEOUT) else {
+            self.last_nettop_at = Some(now);
+            self.prev_nettop.clear();
+            self.cached_nettop_top.clear();
+            return Vec::new();
+        };
+
+        let sampled_at = Instant::now();
+        let current = parse_nettop_csv(&raw);
+        if let Some(prev_at) = self.last_nettop_at {
+            let dt_secs = sampled_at.duration_since(prev_at).as_secs_f64();
+            self.cached_nettop_top = compute_nettop_rates(&self.prev_nettop, &current, dt_secs);
+        }
+        self.prev_nettop = current
+            .into_iter()
+            .map(|(pid, (_, bytes_in, bytes_out))| (pid, (bytes_in, bytes_out)))
+            .collect();
+        self.last_nettop_at = Some(sampled_at);
+        self.cached_nettop_top.clone()
     }
 }
 
@@ -1029,14 +1043,14 @@ impl PlatformCollector for MacosCollector {
     }
 }
 
-fn read_cpu_ticks() -> Vec<[u32; CPU_STATE_MAX]> {
+fn read_cpu_ticks(host_port: u32) -> Vec<[u32; CPU_STATE_MAX]> {
     let mut num_cpus: u32 = 0;
     let mut cpu_info: *mut i32 = std::ptr::null_mut();
     let mut num_cpu_info: u32 = 0;
 
     let kr = unsafe {
         host_processor_info(
-            mach_host_self(),
+            host_port,
             PROCESSOR_CPU_LOAD_INFO,
             &mut num_cpus,
             &mut cpu_info,
@@ -1395,76 +1409,211 @@ unsafe fn cf_dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
     }
 }
 
-fn spawn_nettop_reader(store: Arc<Mutex<HashMap<u32, NettopSample>>>) {
-    std::thread::Builder::new()
-        .name("fleetd-nettop".to_string())
-        .spawn(move || {
+/// Runs a single-sample `/usr/bin/nettop -L 1` snapshot with an open-pipe `stdin`.
+///
+/// Holding the write end of `stdin` open until `nettop` exits avoids a macOS `/usr/bin/nettop`
+/// bug where `/dev/null` or EOF on fd 0 triggers an infinite `DISPATCH_SOURCE_TYPE_READ`
+/// `kevent_qos` spin (100-157% CPU). Using one-shot `-L 1` instead of long-lived `-L 0` also
+/// prevents stdio pipe block-buffering delays and eliminates orphaned spinning children if
+/// `fleetd` crashes or receives `SIGKILL`.
+fn run_nettop_once(timeout: Duration) -> Option<String> {
+    let mut child = Command::new("/usr/bin/nettop")
+        .args([
+            "-P",
+            "-x",
+            "-n",
+            "-c",
+            "-L",
+            "1",
+            "-J",
+            "bytes_in,bytes_out",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let _stdin_guard = child.stdin.take();
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::with_capacity(4096);
+    let mut buf = [0_u8; 4096];
+    let mut eof = false;
+    let mut read_err = false;
+
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            read_err = true;
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
             loop {
-                let child = Command::new("/usr/bin/nettop")
-                    .args(["-P", "-x", "-d", "-s", "4", "-L", "0", "-J", "bytes_in,bytes_out"])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn();
-
-                let mut child = match child {
-                    Ok(c) => c,
-                    Err(_) => {
-                        std::thread::sleep(std::time::Duration::from_secs(10));
-                        continue;
+                match stdout.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
                     }
-                };
-
-                if let Some(stdout) = child.stdout.take() {
-                    let reader = BufReader::new(stdout);
-                    let mut batch_started = false;
-                    let mut seen_header_count = 0_u64;
-                    for line in reader.lines().map_while(Result::ok) {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        if out.len() > 1_048_576 {
+                            read_err = true;
+                            break;
                         }
-                        if trimmed.starts_with(",bytes_in") {
-                            seen_header_count += 1;
-                            batch_started = true;
-                            continue;
-                        }
-                        // Skip the very first cumulative snapshot (header #1); delta frames start at #2
-                        if !batch_started || seen_header_count < 2 {
-                            continue;
-                        }
-                        let mut parts = trimmed.split(',');
-                        let proc_col = match parts.next() {
-                            Some(p) if !p.is_empty() => p,
-                            _ => continue,
-                        };
-                        let bytes_in: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let bytes_out: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-
-                        if let Some((name, pid_str)) = proc_col.rsplit_once('.') {
-                            if let Ok(pid) = pid_str.parse::<u32>() {
-                                // `-s 4` reports 4-second delta -> divide by 4 for B/s
-                                let in_bps = bytes_in / 4;
-                                let out_bps = bytes_out / 4;
-                                if let Ok(mut map) = store.lock() {
-                                    map.insert(
-                                        pid,
-                                        NettopSample {
-                                            name: name.to_string(),
-                                            bytes_in: in_bps,
-                                            bytes_out: out_bps,
-                                            updated_at: Some(Instant::now()),
-                                        },
-                                    );
-                                }
-                            }
-                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        read_err = true;
+                        break;
                     }
                 }
-                let _ = child.wait();
-                std::thread::sleep(std::time::Duration::from_secs(5));
             }
-        })
-        .ok();
+            if eof || read_err {
+                break;
+            }
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            read_err = true;
+            break;
+        }
+    }
+
+    drop(stdout);
+
+    let mut exit_status = None;
+    if eof && !read_err {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let Some(status) = exit_status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    drop(_stdin_guard);
+
+    if !status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn parse_nettop_csv(raw: &str) -> HashMap<u32, (String, u64, u64)> {
+    let mut parsed: HashMap<u32, (String, u64, u64)> = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let trimmed = trimmed.strip_suffix(',').unwrap_or(trimmed);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut rev = trimmed.rsplitn(3, ',');
+        let Some(out_str) = rev.next() else {
+            continue;
+        };
+        let Some(in_str) = rev.next() else {
+            continue;
+        };
+        let Some(proc_col) = rev.next() else {
+            continue;
+        };
+        if proc_col.is_empty() {
+            continue;
+        }
+        let (Ok(bytes_in), Ok(bytes_out)) = (in_str.parse::<u64>(), out_str.parse::<u64>()) else {
+            continue;
+        };
+        let Some((name, pid_str)) = proc_col.rsplit_once('.') else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        parsed
+            .entry(pid)
+            .and_modify(|e| {
+                e.1 = e.1.saturating_add(bytes_in);
+                e.2 = e.2.saturating_add(bytes_out);
+            })
+            .or_insert_with(|| (name.to_string(), bytes_in, bytes_out));
+    }
+    parsed
+}
+
+fn compute_nettop_rates(
+    prev: &HashMap<u32, (u64, u64)>,
+    current: &HashMap<u32, (String, u64, u64)>,
+    dt_secs: f64,
+) -> Vec<ProcessNetIo> {
+    if dt_secs <= 0.05 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (&pid, (name, bytes_in, bytes_out)) in current {
+        let Some(&(prev_in, prev_out)) = prev.get(&pid) else {
+            continue;
+        };
+        let download_bps = (bytes_in.saturating_sub(prev_in) as f64 / dt_secs) as u64;
+        let upload_bps = (bytes_out.saturating_sub(prev_out) as f64 / dt_secs) as u64;
+        let total_bps = download_bps.saturating_add(upload_bps);
+        if total_bps == 0 {
+            continue;
+        }
+        out.push(ProcessNetIo {
+            pid,
+            name: name.clone(),
+            user: String::new(),
+            upload_bps,
+            download_bps,
+            total_bps,
+        });
+    }
+    out.sort_by(|a, b| b.total_bps.cmp(&a.total_bps).then_with(|| a.pid.cmp(&b.pid)));
+    out.truncate(12);
+    out
 }
 
 fn should_keep_macos_iface(name: &str) -> bool {
@@ -1519,5 +1668,159 @@ fn clamp_pct(v: f64) -> f64 {
         0.0
     } else {
         v.clamp(0.0, 100.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MACH_PORT_RIGHT_SEND: u32 = 0;
+
+    unsafe extern "C" {
+        fn mach_port_get_refs(
+            task: u32,
+            name: u32,
+            right: u32,
+            refs: *mut u32,
+        ) -> i32;
+    }
+
+    fn host_port_send_refs() -> u32 {
+        unsafe {
+            let task = mach_task_self();
+            let host = mach_host_self();
+            let mut refs: u32 = 0;
+            let kr = mach_port_get_refs(task, host, MACH_PORT_RIGHT_SEND, &mut refs);
+            mach_port_deallocate(task, host);
+            assert_eq!(kr, 0, "mach_port_get_refs failed: {kr}");
+            // Exclude the temporary reference we just acquired and released.
+            refs.saturating_sub(1)
+        }
+    }
+
+    fn child_nettop_pids(ppid: u32) -> Vec<i32> {
+        let mut found = Vec::new();
+        for pid in list_all_pids() {
+            if pid <= 0 {
+                continue;
+            }
+            let mut bsd: ProcBsdInfo = unsafe { zeroed() };
+            let got = unsafe {
+                proc_pidinfo(
+                    pid,
+                    PROC_PIDTBSDINFO,
+                    0,
+                    &mut bsd as *mut _ as *mut c_void,
+                    size_of::<ProcBsdInfo>() as i32,
+                )
+            };
+            if got > 0 && bsd.pbi_ppid == ppid && extract_proc_name(&bsd) == "nettop" {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn collector_does_not_leak_nettop_child_or_host_port_refs() {
+        let my_pid = std::process::id();
+
+        // Warm up one-time macOS/IOKit lazy host-port initialization before taking the baseline.
+        {
+            let mut warmup = MacosCollector::new();
+            let _ = warmup.collect();
+        }
+        let refs_before = host_port_send_refs();
+
+        {
+            let mut collector = MacosCollector::new();
+            for _ in 0..5 {
+                let _ = collector.collect();
+            }
+        }
+
+        let leaked_children = child_nettop_pids(my_pid);
+        for &pid in &leaked_children {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let refs_after = host_port_send_refs();
+
+        assert!(
+            leaked_children.is_empty(),
+            "MacosCollector leaked live nettop child process(es): {leaked_children:?}"
+        );
+        assert_eq!(
+            refs_after, refs_before,
+            "MacosCollector leaked mach_host_self() send-right refs: before={refs_before}, after={refs_after}"
+        );
+    }
+
+    #[test]
+    fn run_nettop_once_returns_csv_quickly_without_spinning() {
+        let start = Instant::now();
+        let raw = run_nettop_once(NETTOP_TIMEOUT)
+            .expect("one-shot nettop should succeed on macOS");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "one-shot nettop took unexpectedly long: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            raw.lines().any(|l| l.trim().starts_with(",bytes_in")),
+            "expected CSV header from nettop, got: {raw:?}"
+        );
+        assert!(
+            child_nettop_pids(std::process::id()).is_empty(),
+            "one-shot nettop must be fully reaped before returning"
+        );
+    }
+
+    #[test]
+    fn parse_and_diff_nettop_csv_handles_dots_commas_and_counter_drops() {
+        let raw_t0 = "\
+,bytes_in,bytes_out,
+io.tailscale.ip.30159,1000,500,
+Helper, Main.42,8000,2000,
+apsd.605,500,500,
+badline_no_pid,10,20,
+";
+        let raw_t1 = "\
+,bytes_in,bytes_out,
+io.tailscale.ip.30159,5000,1300,
+Helper, Main.42,1000,2400,
+apsd.605,500,500,
+brandnew.999,999999,999999,
+";
+        let s0 = parse_nettop_csv(raw_t0);
+        assert_eq!(s0.len(), 3);
+        assert_eq!(s0.get(&30159), Some(&("io.tailscale.ip".to_string(), 1000, 500)));
+        assert_eq!(s0.get(&42), Some(&("Helper, Main".to_string(), 8000, 2000)));
+
+        let prev: HashMap<u32, (u64, u64)> = s0
+            .into_iter()
+            .map(|(pid, (_, rx, tx))| (pid, (rx, tx)))
+            .collect();
+        let s1 = parse_nettop_csv(raw_t1);
+
+        let rates = compute_nettop_rates(&prev, &s1, 4.0);
+        // brandnew.999 has no baseline -> skipped; apsd.605 had 0 delta -> skipped.
+        assert_eq!(rates.len(), 2);
+
+        // io.tailscale.ip: +4000 in / 4s = 1000 B/s, +800 out / 4s = 200 B/s
+        assert_eq!(rates[0].pid, 30159);
+        assert_eq!(rates[0].name, "io.tailscale.ip");
+        assert_eq!(rates[0].download_bps, 1000);
+        assert_eq!(rates[0].upload_bps, 200);
+        assert_eq!(rates[0].total_bps, 1200);
+
+        // Helper, Main: rx dropped from 8000 -> 1000 (socket closed) -> clamped to 0; tx +400 / 4s = 100 B/s
+        assert_eq!(rates[1].pid, 42);
+        assert_eq!(rates[1].name, "Helper, Main");
+        assert_eq!(rates[1].download_bps, 0);
+        assert_eq!(rates[1].upload_bps, 100);
+        assert_eq!(rates[1].total_bps, 100);
     }
 }
