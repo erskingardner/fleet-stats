@@ -31,6 +31,7 @@ impl Storage {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -1024;
             PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS meta (
@@ -211,14 +212,28 @@ impl Storage {
         let top_mem = snap.memory.top_processes.first().map(|p| p.name.clone());
 
         {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
-                "INSERT OR REPLACE INTO samples_raw (
-                    ts, cpu_pct, mem_used_pct, mem_pressure_pct, swap_used_pct,
-                    disk_primary_pct, disk_read_bps, disk_write_bps,
-                    net_up_bps, net_down_bps, top_cpu_proc, top_mem_proc
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let mut last_bucket = self.last_rollup_bucket.lock().map_err(|e| e.to_string())?;
+            let mut last_prune = self.last_prune_ms.lock().map_err(|e| e.to_string())?;
+            let bucket_ts = (snap.timestamp / 60_000) * 60_000;
+            let should_rollup = bucket_ts >= *last_bucket;
+            let should_prune = snap.timestamp - *last_prune >= 60_000;
+
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("failed starting snapshot tx: {e}"))?;
+
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO samples_raw (
+                            ts, cpu_pct, mem_used_pct, mem_pressure_pct, swap_used_pct,
+                            disk_primary_pct, disk_read_bps, disk_write_bps,
+                            net_up_bps, net_down_bps, top_cpu_proc, top_mem_proc
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    )
+                    .map_err(|e| format!("failed preparing raw sample insert: {e}"))?;
+                stmt.execute(params![
                     snap.timestamp,
                     snap.cpu.total_pct,
                     snap.memory.used_pct,
@@ -231,71 +246,82 @@ impl Storage {
                     snap.network.download_bps as i64,
                     top_cpu,
                     top_mem,
-                ],
-            )
-            .map_err(|e| format!("failed inserting raw sample: {e}"))?;
+                ])
+                .map_err(|e| format!("failed inserting raw sample: {e}"))?;
+            }
 
             // Update 1-minute rollup bucket incrementally
-            let bucket_ts = (snap.timestamp / 60_000) * 60_000;
-            let mut last_bucket = self.last_rollup_bucket.lock().map_err(|e| e.to_string())?;
-            if bucket_ts >= *last_bucket {
-                *last_bucket = bucket_ts;
-                conn.execute(
-                    "INSERT INTO samples_1m (
-                        bucket_ts, sample_count, cpu_avg, cpu_max, mem_avg, mem_max,
-                        mem_pressure_max, swap_max, disk_primary_max,
-                        disk_read_bps, disk_write_bps, net_up_bps, net_down_bps,
-                        top_cpu_proc, top_mem_proc
-                    ) VALUES (?1, 1, ?2, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                    ON CONFLICT(bucket_ts) DO UPDATE SET
-                        cpu_avg = ((cpu_avg * sample_count) + excluded.cpu_avg) / (sample_count + 1),
-                        cpu_max = MAX(cpu_max, excluded.cpu_max),
-                        mem_avg = ((mem_avg * sample_count) + excluded.mem_avg) / (sample_count + 1),
-                        mem_max = MAX(mem_max, excluded.mem_max),
-                        mem_pressure_max = MAX(mem_pressure_max, excluded.mem_pressure_max),
-                        swap_max = MAX(swap_max, excluded.swap_max),
-                        disk_primary_max = MAX(disk_primary_max, excluded.disk_primary_max),
-                        disk_read_bps = ((disk_read_bps * sample_count) + excluded.disk_read_bps) / (sample_count + 1),
-                        disk_write_bps = ((disk_write_bps * sample_count) + excluded.disk_write_bps) / (sample_count + 1),
-                        net_up_bps = ((net_up_bps * sample_count) + excluded.net_up_bps) / (sample_count + 1),
-                        net_down_bps = ((net_down_bps * sample_count) + excluded.net_down_bps) / (sample_count + 1),
-                        top_cpu_proc = CASE WHEN excluded.cpu_max >= cpu_max THEN excluded.top_cpu_proc ELSE top_cpu_proc END,
-                        top_mem_proc = CASE WHEN excluded.mem_max >= mem_max THEN excluded.top_mem_proc ELSE top_mem_proc END,
-                        sample_count = sample_count + 1",
-                    params![
-                        bucket_ts,
-                        snap.cpu.total_pct,
-                        snap.memory.used_pct,
-                        snap.memory.pressure_pct,
-                        swap_pct,
-                        snap.disks.primary_used_pct,
-                        snap.disks.total_read_bps as i64,
-                        snap.disks.total_write_bps as i64,
-                        snap.network.upload_bps as i64,
-                        snap.network.download_bps as i64,
-                        top_cpu,
-                        top_mem,
-                    ],
-                )
+            if should_rollup {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO samples_1m (
+                            bucket_ts, sample_count, cpu_avg, cpu_max, mem_avg, mem_max,
+                            mem_pressure_max, swap_max, disk_primary_max,
+                            disk_read_bps, disk_write_bps, net_up_bps, net_down_bps,
+                            top_cpu_proc, top_mem_proc
+                        ) VALUES (?1, 1, ?2, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                        ON CONFLICT(bucket_ts) DO UPDATE SET
+                            cpu_avg = ((cpu_avg * sample_count) + excluded.cpu_avg) / (sample_count + 1),
+                            cpu_max = MAX(cpu_max, excluded.cpu_max),
+                            mem_avg = ((mem_avg * sample_count) + excluded.mem_avg) / (sample_count + 1),
+                            mem_max = MAX(mem_max, excluded.mem_max),
+                            mem_pressure_max = MAX(mem_pressure_max, excluded.mem_pressure_max),
+                            swap_max = MAX(swap_max, excluded.swap_max),
+                            disk_primary_max = MAX(disk_primary_max, excluded.disk_primary_max),
+                            disk_read_bps = ((disk_read_bps * sample_count) + excluded.disk_read_bps) / (sample_count + 1),
+                            disk_write_bps = ((disk_write_bps * sample_count) + excluded.disk_write_bps) / (sample_count + 1),
+                            net_up_bps = ((net_up_bps * sample_count) + excluded.net_up_bps) / (sample_count + 1),
+                            net_down_bps = ((net_down_bps * sample_count) + excluded.net_down_bps) / (sample_count + 1),
+                            top_cpu_proc = CASE WHEN excluded.cpu_max >= cpu_max THEN excluded.top_cpu_proc ELSE top_cpu_proc END,
+                            top_mem_proc = CASE WHEN excluded.mem_max >= mem_max THEN excluded.top_mem_proc ELSE top_mem_proc END,
+                            sample_count = sample_count + 1",
+                    )
+                    .map_err(|e| format!("failed preparing 1m rollup upsert: {e}"))?;
+                stmt.execute(params![
+                    bucket_ts,
+                    snap.cpu.total_pct,
+                    snap.memory.used_pct,
+                    snap.memory.pressure_pct,
+                    swap_pct,
+                    snap.disks.primary_used_pct,
+                    snap.disks.total_read_bps as i64,
+                    snap.disks.total_write_bps as i64,
+                    snap.network.upload_bps as i64,
+                    snap.network.download_bps as i64,
+                    top_cpu,
+                    top_mem,
+                ])
                 .map_err(|e| format!("failed upserting 1m rollup: {e}"))?;
             }
 
             // Periodic heartbeat + retention prune (every 60s)
-            let mut last_prune = self.last_prune_ms.lock().map_err(|e| e.to_string())?;
-            if snap.timestamp - *last_prune >= 60_000 {
-                *last_prune = snap.timestamp;
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_seen_ms', ?1)",
-                    params![snap.timestamp.to_string()],
-                );
+            if should_prune {
                 let raw_cutoff = snap.timestamp - self.raw_retention_ms;
                 let rollup_cutoff = snap.timestamp - self.rollup_retention_ms;
-                let _ = conn.execute("DELETE FROM samples_raw WHERE ts < ?1", params![raw_cutoff]);
-                let _ = conn.execute(
-                    "DELETE FROM samples_1m WHERE bucket_ts < ?1",
-                    params![rollup_cutoff],
-                );
-                let _ = conn.execute("DELETE FROM events WHERE ts < ?1", params![rollup_cutoff]);
+                let _ = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_seen_ms', ?1)",
+                    )
+                    .and_then(|mut s| s.execute(params![snap.timestamp.to_string()]));
+                let _ = tx
+                    .prepare_cached("DELETE FROM samples_raw WHERE ts < ?1")
+                    .and_then(|mut s| s.execute(params![raw_cutoff]));
+                let _ = tx
+                    .prepare_cached("DELETE FROM samples_1m WHERE bucket_ts < ?1")
+                    .and_then(|mut s| s.execute(params![rollup_cutoff]));
+                let _ = tx
+                    .prepare_cached("DELETE FROM events WHERE ts < ?1")
+                    .and_then(|mut s| s.execute(params![rollup_cutoff]));
+            }
+
+            tx.commit()
+                .map_err(|e| format!("failed committing snapshot tx: {e}"))?;
+
+            if should_rollup {
+                *last_bucket = bucket_ts;
+            }
+            if should_prune {
+                *last_prune = snap.timestamp;
             }
         }
 
@@ -371,7 +397,7 @@ impl Storage {
 
         let mut raw_points: Vec<HistoryPoint> = if use_raw {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT ts, cpu_pct, mem_used_pct, mem_pressure_pct, swap_used_pct,
                             disk_primary_pct, disk_read_bps, disk_write_bps,
                             net_up_bps, net_down_bps, top_cpu_proc, top_mem_proc
@@ -403,7 +429,7 @@ impl Storage {
             rows.filter_map(Result::ok).collect()
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT bucket_ts, cpu_avg, cpu_max, mem_avg, mem_max, mem_pressure_max,
                             swap_max, disk_primary_max, disk_read_bps, disk_write_bps,
                             net_up_bps, net_down_bps, top_cpu_proc, top_mem_proc
@@ -448,7 +474,7 @@ impl Storage {
     pub fn query_events(&self, limit: usize) -> Result<Vec<FleetEvent>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, ts, kind, severity, metric, title, detail, process_name, process_pid, value
                  FROM events ORDER BY ts DESC LIMIT ?1",
             )

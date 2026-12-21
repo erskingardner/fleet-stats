@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::storage::Storage;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tracing::{info, warn};
 
 struct RuleTracker {
@@ -29,21 +29,26 @@ impl Default for RuleTracker {
 pub struct AlertEngine {
     config: AlertConfig,
     trackers: HashMap<String, RuleTracker>,
-    http: reqwest::Client,
+    http: OnceLock<reqwest::Client>,
 }
 
 impl AlertEngine {
     pub fn new(config: AlertConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
         Self {
             config,
             trackers: HashMap::new(),
-            http,
+            http: OnceLock::new(),
         }
+    }
+
+    fn http_client(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default()
+        })
     }
 
     pub fn config(&self) -> &AlertConfig {
@@ -314,7 +319,7 @@ impl AlertEngine {
             if event.kind != EventKind::AlertResolved && event.severity < target.min_severity {
                 continue;
             }
-            let client = self.http.clone();
+            let client = self.http_client().clone();
             let target = target.clone();
             let host = hostname.to_string();
             let ev = event.clone();
@@ -524,5 +529,14 @@ mod tests {
         assert!(validate_webhook_url("https://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_webhook_url("https://10.0.0.1/internal").is_err());
         assert!(validate_webhook_url("https://100.64.1.2/tailnet").is_err());
+    }
+
+    #[test]
+    fn alert_engine_defers_http_client_until_webhook_dispatch() {
+        let engine = AlertEngine::new(AlertConfig::default());
+        assert!(
+            engine.http.get().is_none(),
+            "reqwest::Client should not be initialized when no webhooks are dispatched"
+        );
     }
 }
