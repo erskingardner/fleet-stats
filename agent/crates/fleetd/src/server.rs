@@ -29,13 +29,34 @@ use tracing::warn;
 
 const MAX_SSE_CLIENTS: usize = 16;
 
+/// Pre-serialized SSE payload shared across all subscribers via `Arc<str>`.
+#[derive(Clone, Debug)]
+pub struct BroadcastEvent {
+    pub event: &'static str,
+    pub data: Arc<str>,
+}
+
+impl BroadcastEvent {
+    pub fn from_message(msg: &StreamMessage) -> Option<Self> {
+        let event = match msg {
+            StreamMessage::Snapshot { .. } => "snapshot",
+            StreamMessage::Event { .. } => "event",
+        };
+        let json = serde_json::to_string(msg).ok()?;
+        Some(Self {
+            event,
+            data: Arc::from(json),
+        })
+    }
+}
+
 pub struct AppState {
     pub config: RwLock<AgentConfig>,
     pub config_path: PathBuf,
     pub latest_snapshot: RwLock<Option<HostSnapshot>>,
     pub storage: Arc<Storage>,
     pub alert_engine: Mutex<AlertEngine>,
-    pub tx: broadcast::Sender<StreamMessage>,
+    pub tx: broadcast::Sender<BroadcastEvent>,
     pub sse_slots: Arc<Semaphore>,
 }
 
@@ -253,22 +274,16 @@ async fn get_stream(State(state): State<Arc<AppState>>) -> Response {
     let rx = state.tx.subscribe();
 
     let initial_stream = futures_util::stream::iter(initial.into_iter().filter_map(|s| {
-        let msg = StreamMessage::Snapshot { data: s };
-        serde_json::to_string(&msg)
-            .ok()
-            .map(|json| Ok::<Event, Infallible>(Event::default().event("snapshot").data(json)))
+        let ev = BroadcastEvent::from_message(&StreamMessage::Snapshot { data: s })?;
+        Some(Ok::<Event, Infallible>(
+            Event::default().event(ev.event).data(ev.data.as_ref()),
+        ))
     }));
 
     let live_stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(msg) => {
-            let ev_name = match &msg {
-                StreamMessage::Snapshot { .. } => "snapshot",
-                StreamMessage::Event { .. } => "event",
-            };
-            serde_json::to_string(&msg)
-                .ok()
-                .map(|json| Ok::<Event, Infallible>(Event::default().event(ev_name).data(json)))
-        }
+        Ok(msg) => Some(Ok::<Event, Infallible>(
+            Event::default().event(msg.event).data(msg.data.as_ref()),
+        )),
         Err(_) => None,
     });
 
@@ -393,7 +408,7 @@ mod tests {
         cfg.db_path = db_path.clone();
 
         let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
-        let (tx, _) = broadcast::channel::<StreamMessage>(8);
+        let (tx, _) = broadcast::channel::<BroadcastEvent>(8);
         let state = Arc::new(AppState {
             config: RwLock::new(cfg.clone()),
             config_path: cfg_path,
@@ -526,5 +541,32 @@ mod tests {
             app.oneshot(with_auth).await.unwrap().status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn broadcast_event_preserves_sse_wire_contract() {
+        use crate::model::{AlertSeverity, EventKind, FleetEvent};
+
+        let ev = FleetEvent {
+            id: 7,
+            timestamp: 1_700_000_000_000,
+            kind: EventKind::AlertTriggered,
+            severity: AlertSeverity::Critical,
+            metric: Some("cpu".into()),
+            title: "High CPU Load".into(),
+            detail: "98%".into(),
+            process_name: Some("worker".into()),
+            process_pid: Some(42),
+            value: Some(98.0),
+        };
+        let encoded = BroadcastEvent::from_message(&StreamMessage::Event { data: ev })
+            .expect("should encode StreamMessage::Event");
+        assert_eq!(encoded.event, "event");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&encoded.data).expect("valid JSON payload");
+        assert_eq!(parsed["type"], "event");
+        assert_eq!(parsed["data"]["id"], 7);
+        assert_eq!(parsed["data"]["title"], "High CPU Load");
     }
 }

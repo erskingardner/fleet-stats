@@ -9,7 +9,7 @@ use alerts::AlertEngine;
 use clap::{Parser, Subcommand};
 use config::{AgentConfig, default_config_path, resolve_bind_addresses};
 use model::StreamMessage;
-use server::AppState;
+use server::{AppState, BroadcastEvent};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,7 +77,7 @@ enum Commands {
     Snapshot,
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -217,7 +217,7 @@ async fn run_server(
     // Prime initial counters so first published tick has valid deltas
     let _ = platform_collector.collect();
 
-    let (tx, _) = broadcast::channel::<StreamMessage>(64);
+    let (tx, _) = broadcast::channel::<BroadcastEvent>(64);
     let bind_addrs = resolve_bind_addresses(&cfg.bind);
     let tailscale_only = cfg.tailscale_only;
     let auth_mode = if cfg.token.trim().is_empty() {
@@ -277,11 +277,19 @@ async fn run_server(
                 *latest = Some(collected.snapshot.clone());
             }
 
-            let _ = sampler_state.tx.send(StreamMessage::Snapshot {
-                data: collected.snapshot,
-            });
-            for ev in new_events {
-                let _ = sampler_state.tx.send(StreamMessage::Event { data: ev });
+            if sampler_state.tx.receiver_count() > 0 {
+                if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Snapshot {
+                    data: collected.snapshot,
+                }) {
+                    let _ = sampler_state.tx.send(ev);
+                }
+                for fleet_ev in new_events {
+                    if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Event {
+                        data: fleet_ev,
+                    }) {
+                        let _ = sampler_state.tx.send(ev);
+                    }
+                }
             }
         }
     });
