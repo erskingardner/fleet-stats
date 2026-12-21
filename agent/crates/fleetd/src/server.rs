@@ -13,14 +13,15 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 use tokio_stream::StreamExt;
@@ -37,6 +38,24 @@ pub struct BroadcastEvent {
 }
 
 impl BroadcastEvent {
+    pub fn from_snapshot(data: &HostSnapshot) -> Option<Self> {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            data: &'a HostSnapshot,
+        }
+        let json = serde_json::to_string(&Envelope {
+            kind: "snapshot",
+            data,
+        })
+        .ok()?;
+        Some(Self {
+            event: "snapshot",
+            data: Arc::from(json),
+        })
+    }
+
     pub fn from_message(msg: &StreamMessage) -> Option<Self> {
         let event = match msg {
             StreamMessage::Snapshot { .. } => "snapshot",
@@ -53,16 +72,23 @@ impl BroadcastEvent {
 pub struct AppState {
     pub config: RwLock<AgentConfig>,
     pub config_path: PathBuf,
-    pub latest_snapshot: RwLock<Option<HostSnapshot>>,
+    pub latest_snapshot: RwLock<Option<Arc<HostSnapshot>>>,
     pub storage: Arc<Storage>,
     pub alert_engine: Mutex<AlertEngine>,
     pub tx: broadcast::Sender<BroadcastEvent>,
     pub sse_slots: Arc<Semaphore>,
+    pub started_at: Instant,
+    /// Monotonic milliseconds since `started_at` (+1 so `0` means never requested).
+    pub last_snapshot_req_ms: AtomicU64,
 }
 
 impl AppState {
     pub fn new_sse_semaphore() -> Arc<Semaphore> {
         Arc::new(Semaphore::new(MAX_SSE_CLIENTS))
+    }
+
+    pub fn monotonic_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
     }
 }
 
@@ -216,13 +242,13 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             Json(HealthResponse {
                 status: "ok".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                hostname: s.host.hostname,
+                hostname: s.host.hostname.clone(),
                 os: s.host.os,
-                os_version: s.host.os_version,
-                arch: s.host.arch,
+                os_version: s.host.os_version.clone(),
+                arch: s.host.arch.clone(),
                 uptime_secs: s.host.uptime_secs,
-                boot_id: s.host.boot_id,
-                cpu_model: s.host.cpu_model,
+                boot_id: s.host.boot_id.clone(),
+                cpu_model: s.host.cpu_model.clone(),
                 cpu_cores: s.cpu.cores.len(),
                 memory_total_bytes: s.memory.total_bytes,
             }),
@@ -237,9 +263,12 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn get_snapshot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state
+        .last_snapshot_req_ms
+        .store(state.monotonic_ms().saturating_add(1), Ordering::Relaxed);
     let snap = state.latest_snapshot.read().await.clone();
     match snap {
-        Some(s) => (StatusCode::OK, Json(s)).into_response(),
+        Some(s) => (StatusCode::OK, Json(s.as_ref())).into_response(),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "warming up" })),
@@ -270,11 +299,11 @@ async fn get_stream(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     };
 
-    let initial = state.latest_snapshot.read().await.clone();
     let rx = state.tx.subscribe();
+    let initial = state.latest_snapshot.read().await.clone();
 
     let initial_stream = futures_util::stream::iter(initial.into_iter().filter_map(|s| {
-        let ev = BroadcastEvent::from_message(&StreamMessage::Snapshot { data: s })?;
+        let ev = BroadcastEvent::from_snapshot(&s)?;
         Some(Ok::<Event, Infallible>(
             Event::default().event(ev.event).data(ev.data.as_ref()),
         ))
@@ -417,6 +446,8 @@ mod tests {
             alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
             tx,
             sse_slots: AppState::new_sse_semaphore(),
+            started_at: Instant::now(),
+            last_snapshot_req_ms: AtomicU64::new(0),
         });
         router(state)
     }
@@ -568,5 +599,66 @@ mod tests {
         assert_eq!(parsed["type"], "event");
         assert_eq!(parsed["data"]["id"], 7);
         assert_eq!(parsed["data"]["title"], "High CPU Load");
+
+        // Verify borrowed snapshot serialization matches StreamMessage::Snapshot byte-for-byte.
+        let snap = HostSnapshot {
+            timestamp: 1_700_000_000_000,
+            host: crate::model::HostInfo {
+                hostname: "mac".into(),
+                os: crate::model::OsKind::Macos,
+                os_version: "macOS 15".into(),
+                arch: "aarch64".into(),
+                uptime_secs: 42,
+                boot_id: "boot-1".into(),
+                cpu_model: "Apple M4".into(),
+            },
+            cpu: crate::model::CpuMetrics {
+                total_pct: 12.5,
+                user_pct: 10.0,
+                system_pct: 2.5,
+                iowait_pct: 0.0,
+                idle_pct: 87.5,
+                load_avg: [1.0, 1.0, 1.0],
+                cores: vec![],
+                top_processes: vec![],
+            },
+            memory: crate::model::MemoryMetrics {
+                total_bytes: 1024,
+                used_bytes: 512,
+                used_pct: 50.0,
+                app_bytes: 256,
+                wired_bytes: 128,
+                compressed_bytes: 64,
+                cached_bytes: 64,
+                free_bytes: 512,
+                swap_used_bytes: 0,
+                swap_total_bytes: 0,
+                pressure_level: crate::model::PressureLevel::Normal,
+                pressure_pct: 25.0,
+                psi_some_avg10: None,
+                psi_full_avg10: None,
+                top_processes: vec![],
+            },
+            disks: crate::model::DiskMetrics {
+                primary_used_pct: 40.0,
+                total_read_bps: 0,
+                total_write_bps: 0,
+                volumes: vec![],
+                top_processes: vec![],
+            },
+            network: crate::model::NetworkMetrics {
+                upload_bps: 10,
+                download_bps: 20,
+                interfaces: vec![],
+                top_processes: vec![],
+            },
+            active_alerts: vec![],
+        };
+        let from_ref = BroadcastEvent::from_snapshot(&snap).expect("encode borrowed snapshot");
+        let from_msg =
+            BroadcastEvent::from_message(&StreamMessage::Snapshot { data: snap })
+                .expect("encode owned snapshot");
+        assert_eq!(from_ref.event, from_msg.event);
+        assert_eq!(from_ref.data, from_msg.data);
     }
 }

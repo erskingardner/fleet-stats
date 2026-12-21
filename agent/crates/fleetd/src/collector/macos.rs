@@ -1,4 +1,4 @@
-use crate::collector::{CollectionResult, PlatformCollector, username_for_uid};
+use crate::collector::{CollectionResult, PlatformCollector, resolve_uid, top_k_by};
 use crate::model::{
     CoreKind, CoreUsage, CpuMetrics, DiskMetrics, DiskVolume, HostInfo, HostSnapshot,
     MemoryMetrics, NetworkInterface, NetworkMetrics, OsKind, PressureLevel, ProcessCpu,
@@ -286,9 +286,11 @@ unsafe extern "C" {
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
-const NETTOP_POLL_INTERVAL: Duration = Duration::from_secs(4);
+// Target 4s nettop cadence with 500ms tolerance so 2s sampler jitter doesn't slip polls to 6s.
+const NETTOP_POLL_GATE: Duration = Duration::from_millis(3500);
 const NETTOP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_UID_CACHE_ENTRIES: usize = 2048;
+const TOP_PROCESS_LIMIT: usize = 12;
 
 struct PrevProc {
     cpu_ns: u64,
@@ -311,6 +313,7 @@ pub struct MacosCollector {
 
     prev_sample_at: Option<Instant>,
     prev_core_ticks: Vec<[u32; CPU_STATE_MAX]>,
+    pids_buf: Vec<i32>,
     prev_procs: HashMap<u32, PrevProc>,
     uid_cache: HashMap<u32, String>,
     prev_disk_io: HashMap<String, (u64, u64)>,
@@ -368,6 +371,7 @@ impl MacosCollector {
             host_port,
             prev_sample_at: None,
             prev_core_ticks: Vec::new(),
+            pids_buf: Vec::new(),
             prev_procs: HashMap::new(),
             uid_cache: HashMap::new(),
             prev_disk_io: HashMap::new(),
@@ -452,17 +456,39 @@ impl MacosCollector {
         &mut self,
         dt_secs: f64,
     ) -> (Vec<ProcessCpu>, Vec<ProcessMemory>, Vec<ProcessDiskIo>) {
-        let pids = list_all_pids();
-        let mut next_prev: HashMap<u32, PrevProc> = HashMap::with_capacity(pids.len());
+        struct CpuCandidate {
+            pid: u32,
+            uid: u32,
+            name: [libc::c_char; 32],
+            cpu_pct: f64,
+            memory_bytes: u64,
+        }
+        struct MemCandidate {
+            pid: u32,
+            uid: u32,
+            name: [libc::c_char; 32],
+            memory_bytes: u64,
+        }
+        struct DiskCandidate {
+            pid: u32,
+            uid: u32,
+            name: [libc::c_char; 32],
+            read_bps: u64,
+            write_bps: u64,
+            total_bps: u64,
+        }
+
+        list_all_pids_into(&mut self.pids_buf);
+        let mut next_prev: HashMap<u32, PrevProc> = HashMap::with_capacity(self.pids_buf.len());
         if self.uid_cache.len() > MAX_UID_CACHE_ENTRIES {
             self.uid_cache.clear();
         }
 
-        let mut cpu_list = Vec::new();
-        let mut mem_list = Vec::new();
-        let mut disk_list = Vec::new();
+        let mut cpu_candidates = Vec::new();
+        let mut mem_candidates = Vec::with_capacity(self.pids_buf.len());
+        let mut disk_candidates = Vec::new();
 
-        for pid in pids {
+        for &pid in &self.pids_buf {
             if pid <= 0 {
                 continue;
             }
@@ -479,25 +505,8 @@ impl MacosCollector {
             if got_bsd <= 0 {
                 continue;
             }
-            let name = extract_proc_name(&bsd);
-            if name.is_empty() {
+            let Some(raw_name) = extract_proc_name_buf(&bsd) else {
                 continue;
-            }
-            let user = self
-                .uid_cache
-                .entry(bsd.pbi_uid)
-                .or_insert_with(|| username_for_uid(bsd.pbi_uid))
-                .clone();
-
-            let mut task: ProcTaskInfo = unsafe { zeroed() };
-            let got_task = unsafe {
-                proc_pidinfo(
-                    pid,
-                    PROC_PIDTASKINFO,
-                    0,
-                    &mut task as *mut _ as *mut c_void,
-                    size_of::<ProcTaskInfo>() as i32,
-                )
             };
 
             let mut rusage: RusageInfoV4 = unsafe { zeroed() };
@@ -505,75 +514,86 @@ impl MacosCollector {
                 proc_pid_rusage(pid, RUSAGE_INFO_V4, &mut rusage as *mut _ as *mut c_void) == 0
             };
 
-            let cpu_ticks = if got_task > 0 {
-                task.pti_total_user.saturating_add(task.pti_total_system)
-            } else if got_rusage {
-                rusage.ri_user_time.saturating_add(rusage.ri_system_time)
+            // RUSAGE_INFO_V4 already provides CPU ticks, physical footprint, resident size, and
+            // disk I/O in one syscall; only fall back to PROC_PIDTASKINFO if rusage fails.
+            let (cpu_ticks, mem_bytes, disk_read, disk_write) = if got_rusage {
+                let ticks = rusage.ri_user_time.saturating_add(rusage.ri_system_time);
+                let mem = if rusage.ri_phys_footprint > 0 {
+                    rusage.ri_phys_footprint
+                } else {
+                    rusage.ri_resident_size
+                };
+                (
+                    ticks,
+                    mem,
+                    rusage.ri_diskio_bytesread,
+                    rusage.ri_diskio_byteswritten,
+                )
             } else {
-                0
+                let mut task: ProcTaskInfo = unsafe { zeroed() };
+                let got_task = unsafe {
+                    proc_pidinfo(
+                        pid,
+                        PROC_PIDTASKINFO,
+                        0,
+                        &mut task as *mut _ as *mut c_void,
+                        size_of::<ProcTaskInfo>() as i32,
+                    )
+                };
+                if got_task > 0 {
+                    (
+                        task.pti_total_user.saturating_add(task.pti_total_system),
+                        task.pti_resident_size,
+                        0,
+                        0,
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                }
             };
+
             let cpu_ns = (cpu_ticks as u128 * self.timebase.numer as u128
                 / self.timebase.denom as u128) as u64;
 
-            let mem_bytes = if got_rusage && rusage.ri_phys_footprint > 0 {
-                rusage.ri_phys_footprint
-            } else if got_task > 0 {
-                task.pti_resident_size
-            } else {
-                0
-            };
-
-            let disk_read = if got_rusage {
-                rusage.ri_diskio_bytesread
-            } else {
-                0
-            };
-            let disk_write = if got_rusage {
-                rusage.ri_diskio_byteswritten
-            } else {
-                0
-            };
-
             let pid_u32 = pid as u32;
-            if let Some(prev) = self.prev_procs.get(&pid_u32) {
-                if dt_secs > 0.05 {
-                    let d_cpu_ns = cpu_ns.saturating_sub(prev.cpu_ns);
-                    let cpu_pct = (d_cpu_ns as f64 / (dt_secs * 1_000_000_000.0)) * 100.0;
-                    if cpu_pct >= 0.05 {
-                        cpu_list.push(ProcessCpu {
-                            pid: pid_u32,
-                            name: name.clone(),
-                            user: user.clone(),
-                            cpu_pct,
-                            memory_bytes: mem_bytes,
-                        });
-                    }
+            if dt_secs > 0.05
+                && let Some(prev) = self.prev_procs.get(&pid_u32)
+            {
+                let d_cpu_ns = cpu_ns.saturating_sub(prev.cpu_ns);
+                let cpu_pct = (d_cpu_ns as f64 / (dt_secs * 1_000_000_000.0)) * 100.0;
+                if cpu_pct >= 0.05 {
+                    cpu_candidates.push(CpuCandidate {
+                        pid: pid_u32,
+                        uid: bsd.pbi_uid,
+                        name: raw_name,
+                        cpu_pct,
+                        memory_bytes: mem_bytes,
+                    });
+                }
 
-                    let d_read = disk_read.saturating_sub(prev.disk_read);
-                    let d_write = disk_write.saturating_sub(prev.disk_write);
-                    let read_bps = (d_read as f64 / dt_secs) as u64;
-                    let write_bps = (d_write as f64 / dt_secs) as u64;
-                    let total_bps = read_bps.saturating_add(write_bps);
-                    if total_bps > 0 {
-                        disk_list.push(ProcessDiskIo {
-                            pid: pid_u32,
-                            name: name.clone(),
-                            user: user.clone(),
-                            read_bps,
-                            write_bps,
-                            total_bps,
-                        });
-                    }
+                let d_read = disk_read.saturating_sub(prev.disk_read);
+                let d_write = disk_write.saturating_sub(prev.disk_write);
+                let read_bps = (d_read as f64 / dt_secs) as u64;
+                let write_bps = (d_write as f64 / dt_secs) as u64;
+                let total_bps = read_bps.saturating_add(write_bps);
+                if total_bps > 0 {
+                    disk_candidates.push(DiskCandidate {
+                        pid: pid_u32,
+                        uid: bsd.pbi_uid,
+                        name: raw_name,
+                        read_bps,
+                        write_bps,
+                        total_bps,
+                    });
                 }
             }
 
             if mem_bytes > 0 {
-                mem_list.push(ProcessMemory {
+                mem_candidates.push(MemCandidate {
                     pid: pid_u32,
-                    name,
-                    user,
+                    uid: bsd.pbi_uid,
+                    name: raw_name,
                     memory_bytes: mem_bytes,
-                    oom_score: None,
                 });
             }
 
@@ -589,14 +609,49 @@ impl MacosCollector {
 
         self.prev_procs = next_prev;
 
-        cpu_list.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
-        cpu_list.truncate(12);
+        top_k_by(&mut cpu_candidates, TOP_PROCESS_LIMIT, |a, b| {
+            b.cpu_pct.total_cmp(&a.cpu_pct)
+        });
+        top_k_by(&mut mem_candidates, TOP_PROCESS_LIMIT, |a, b| {
+            b.memory_bytes.cmp(&a.memory_bytes)
+        });
+        top_k_by(&mut disk_candidates, TOP_PROCESS_LIMIT, |a, b| {
+            b.total_bps.cmp(&a.total_bps)
+        });
 
-        mem_list.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
-        mem_list.truncate(12);
+        let cpu_list = cpu_candidates
+            .into_iter()
+            .map(|c| ProcessCpu {
+                pid: c.pid,
+                name: cstr_to_string(&c.name),
+                user: resolve_uid(&mut self.uid_cache, c.uid),
+                cpu_pct: c.cpu_pct,
+                memory_bytes: c.memory_bytes,
+            })
+            .collect();
 
-        disk_list.sort_by(|a, b| b.total_bps.cmp(&a.total_bps));
-        disk_list.truncate(12);
+        let mem_list = mem_candidates
+            .into_iter()
+            .map(|c| ProcessMemory {
+                pid: c.pid,
+                name: cstr_to_string(&c.name),
+                user: resolve_uid(&mut self.uid_cache, c.uid),
+                memory_bytes: c.memory_bytes,
+                oom_score: None,
+            })
+            .collect();
+
+        let disk_list = disk_candidates
+            .into_iter()
+            .map(|c| ProcessDiskIo {
+                pid: c.pid,
+                name: cstr_to_string(&c.name),
+                user: resolve_uid(&mut self.uid_cache, c.uid),
+                read_bps: c.read_bps,
+                write_bps: c.write_bps,
+                total_bps: c.total_bps,
+            })
+            .collect();
 
         (cpu_list, mem_list, disk_list)
     }
@@ -816,7 +871,7 @@ impl MacosCollector {
         }
     }
 
-    fn collect_network(&mut self, dt_secs: f64) -> NetworkMetrics {
+    fn collect_network(&mut self, dt_secs: f64, collect_net_procs: bool) -> NetworkMetrics {
         let mut if_map: HashMap<String, (bool, Vec<String>, Vec<String>, u64, u64)> = HashMap::new();
 
         // First collect 64-bit interface byte counters via IFMIB sysctl (no 4GB wrap)
@@ -946,8 +1001,8 @@ impl MacosCollector {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
-        // Sample per-process network rates via periodic one-shot nettop
-        let top_processes = self.collect_nettop_top_processes();
+        // Sample per-process network rates via periodic one-shot nettop only when clients are watching
+        let top_processes = self.collect_nettop_top_processes(collect_net_procs);
 
         NetworkMetrics {
             upload_bps: total_up,
@@ -957,10 +1012,18 @@ impl MacosCollector {
         }
     }
 
-    fn collect_nettop_top_processes(&mut self) -> Vec<ProcessNetIo> {
+    fn collect_nettop_top_processes(&mut self, collect_net_procs: bool) -> Vec<ProcessNetIo> {
+        if !collect_net_procs {
+            self.last_nettop_attempt = None;
+            self.last_nettop_sample_at = None;
+            self.prev_nettop.clear();
+            self.cached_nettop_top.clear();
+            return Vec::new();
+        }
+
         let now = Instant::now();
         if let Some(last) = self.last_nettop_attempt
-            && now.duration_since(last) < NETTOP_POLL_INTERVAL
+            && now.duration_since(last) < NETTOP_POLL_GATE
         {
             return self.cached_nettop_top.clone();
         }
@@ -993,7 +1056,7 @@ impl PlatformCollector for MacosCollector {
         self.boot_id.clone()
     }
 
-    fn collect(&mut self) -> CollectionResult {
+    fn collect(&mut self, collect_net_procs: bool) -> CollectionResult {
         let now = Instant::now();
         let dt_secs = self
             .prev_sample_at
@@ -1006,7 +1069,7 @@ impl PlatformCollector for MacosCollector {
         let (top_cpu, top_mem, top_disk) = self.collect_processes(dt_secs);
         let memory = self.collect_memory(top_mem);
         let disks = self.collect_disks(dt_secs, top_disk);
-        let network = self.collect_network(dt_secs);
+        let network = self.collect_network(dt_secs, collect_net_procs);
 
         let uptime_secs = sysctl_boottime()
             .map(|bt| (Utc::now().timestamp() - bt).max(0) as u64)
@@ -1095,43 +1158,45 @@ fn read_loadavg() -> [f64; 3] {
     load
 }
 
-fn list_all_pids() -> Vec<i32> {
+fn list_all_pids_into(pids: &mut Vec<i32>) {
+    pids.clear();
     let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
     if estimated <= 0 {
-        return Vec::new();
+        return;
     }
     let capacity = (estimated as usize) + 64;
-    let mut pids = vec![0_i32; capacity];
-    let bytes = unsafe {
+    pids.resize(capacity, 0);
+    // Apple's proc_listallpids returns the number of PIDs written (not bytes).
+    let count = unsafe {
         proc_listallpids(
             pids.as_mut_ptr() as *mut c_void,
             (pids.len() * size_of::<i32>()) as i32,
         )
     };
-    if bytes <= 0 {
-        return Vec::new();
+    if count <= 0 {
+        pids.clear();
+        return;
     }
-    let count = (bytes as usize) / size_of::<i32>();
-    pids.truncate(count.min(pids.len()));
-    pids
+    pids.truncate((count as usize).min(pids.len()));
 }
 
-fn extract_proc_name(bsd: &ProcBsdInfo) -> String {
-    let long_name = cstr_to_string(&bsd.pbi_name);
-    if !long_name.is_empty() {
-        long_name
-    } else {
-        cstr_to_string(&bsd.pbi_comm)
+fn extract_proc_name_buf(bsd: &ProcBsdInfo) -> Option<[libc::c_char; 32]> {
+    if bsd.pbi_name[0] != 0 {
+        return Some(bsd.pbi_name);
     }
+    if bsd.pbi_comm[0] != 0 {
+        let mut buf = [0 as libc::c_char; 32];
+        buf[..bsd.pbi_comm.len()].copy_from_slice(&bsd.pbi_comm);
+        return Some(buf);
+    }
+    None
 }
 
 fn cstr_to_string(buf: &[libc::c_char]) -> String {
-    let bytes: Vec<u8> = buf
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    // SAFETY: `libc::c_char` and `u8` have identical size and alignment (1 byte).
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn sysctl_string(name: &str) -> Option<String> {
@@ -1708,7 +1773,9 @@ mod tests {
 
     fn child_pids_named(ppid: u32, target_name: &str) -> Vec<i32> {
         let mut found = Vec::new();
-        for pid in list_all_pids() {
+        let mut pids = Vec::new();
+        list_all_pids_into(&mut pids);
+        for pid in pids {
             if pid <= 0 {
                 continue;
             }
@@ -1722,7 +1789,12 @@ mod tests {
                     size_of::<ProcBsdInfo>() as i32,
                 )
             };
-            if got > 0 && bsd.pbi_ppid == ppid && extract_proc_name(&bsd) == target_name {
+            if got > 0
+                && bsd.pbi_ppid == ppid
+                && extract_proc_name_buf(&bsd)
+                    .map(|raw| cstr_to_string(&raw) == target_name)
+                    .unwrap_or(false)
+            {
                 found.push(pid);
             }
         }
@@ -1737,14 +1809,14 @@ mod tests {
         // Warm up one-time macOS/IOKit lazy host-port initialization before taking the baseline.
         {
             let mut warmup = MacosCollector::new();
-            let _ = warmup.collect();
+            let _ = warmup.collect(true);
         }
         let refs_before = host_port_send_refs();
 
         {
             let mut collector = MacosCollector::new();
             for _ in 0..5 {
-                let _ = collector.collect();
+                let _ = collector.collect(true);
             }
         }
 
@@ -1853,5 +1925,53 @@ brandnew.999,999999,999999,
         assert_eq!(rates[1].download_bps, 0);
         assert_eq!(rates[1].upload_bps, 100);
         assert_eq!(rates[1].total_bps, 100);
+    }
+
+    #[test]
+    fn collect_without_net_procs_skips_nettop_and_clears_cached_state() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut col = MacosCollector::new();
+        let idle = col.collect(false);
+        assert!(idle.snapshot.network.top_processes.is_empty());
+        assert!(
+            col.last_nettop_attempt.is_none(),
+            "idle collect(false) should not invoke nettop"
+        );
+
+        let _ = col.collect(true);
+        assert!(
+            col.last_nettop_attempt.is_some(),
+            "active collect(true) should invoke nettop"
+        );
+
+        let idle_again = col.collect(false);
+        assert!(idle_again.snapshot.network.top_processes.is_empty());
+        assert!(col.last_nettop_attempt.is_none());
+        assert!(col.prev_nettop.is_empty());
+    }
+
+    #[test]
+    fn list_all_pids_into_returns_full_process_list_including_self() {
+        let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        assert!(estimated > 0);
+        let mut pids = Vec::new();
+        list_all_pids_into(&mut pids);
+        let self_pid = std::process::id() as i32;
+        assert!(
+            pids.contains(&self_pid),
+            "expected current PID {self_pid} in returned PID list (len={})",
+            pids.len()
+        );
+        assert!(
+            pids.contains(&1),
+            "expected launchd PID 1 in returned PID list (len={})",
+            pids.len()
+        );
+        // Catch regressions that accidentally divide proc_listallpids's PID count by sizeof(i32).
+        assert!(
+            pids.len() * 2 >= estimated as usize,
+            "expected ~{estimated} PIDs, got only {}",
+            pids.len()
+        );
     }
 }
