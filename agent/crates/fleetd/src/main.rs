@@ -13,8 +13,8 @@ use server::{AppState, BroadcastEvent};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use storage::Storage;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::{error, info, warn};
@@ -237,7 +237,8 @@ async fn run_server(
         alert_engine,
         tx: tx.clone(),
         sse_slots: AppState::new_sse_semaphore(),
-        last_snapshot_req_ms: AtomicI64::new(0),
+        started_at: Instant::now(),
+        last_snapshot_req_ms: AtomicU64::new(0),
     });
 
     // Background telemetry sampler loop
@@ -249,10 +250,12 @@ async fn run_server(
 
         loop {
             ticker.tick().await;
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let last_snap_req = sampler_state.last_snapshot_req_ms.load(Ordering::Relaxed);
-            let collect_net_procs = sampler_state.tx.receiver_count() > 0
-                || (last_snap_req > 0 && now_ms.saturating_sub(last_snap_req) < 15_000);
+            let collect_net_procs = should_collect_net_procs(
+                sampler_state.tx.receiver_count() > 0,
+                sampler_state.last_snapshot_req_ms.load(Ordering::Relaxed),
+                sampler_state.monotonic_ms(),
+                interval_secs,
+            );
 
             let col_clone = collector.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -275,34 +278,8 @@ async fn run_server(
             };
             collected.snapshot.active_alerts = active_alerts;
 
-            if sampler_state.tx.receiver_count() > 0 {
-                if let Some(ev) = BroadcastEvent::from_snapshot(&collected.snapshot) {
-                    let _ = sampler_state.tx.send(ev);
-                }
-                for fleet_ev in new_events {
-                    if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Event {
-                        data: fleet_ev,
-                    }) {
-                        let _ = sampler_state.tx.send(ev);
-                    }
-                }
-            }
-
-            let storage = sampler_state.storage.clone();
-            let snapshot = collected.snapshot;
-            let persist_res = tokio::task::spawn_blocking(move || {
-                let err = storage.record_snapshot(&snapshot).err();
-                (snapshot, err)
-            })
-            .await;
-
-            if let Ok((snapshot, err)) = persist_res {
-                if let Some(e) = err {
-                    warn!(error = %e, "failed persisting telemetry snapshot");
-                }
-                let mut latest = sampler_state.latest_snapshot.write().await;
-                *latest = Some(snapshot);
-            }
+            let snapshot = Arc::new(collected.snapshot);
+            publish_snapshot(&sampler_state, snapshot, new_events).await;
         }
     });
 
@@ -400,5 +377,197 @@ async fn shutdown_signal(parent_pid: Option<i32>) {
         _ = ctrl_c => {},
         _ = terminate => {},
         _ = parent_gone => {},
+    }
+}
+
+/// Returns whether per-process network telemetry should be collected for this tick.
+/// Active SSE subscribers always enable collection; HTTP `/v1/snapshot` pollers keep it active
+/// for at least 60s (or 6 sampler intervals when `interval_secs > 10`) so slow pollers establish
+/// and retain a rate baseline without burning CPU on idle headless hosts.
+fn should_collect_net_procs(
+    has_stream_clients: bool,
+    last_snapshot_req_ms_plus_one: u64,
+    now_mono_ms: u64,
+    interval_secs: u64,
+) -> bool {
+    if has_stream_clients {
+        return true;
+    }
+    let Some(last_req_ms) = last_snapshot_req_ms_plus_one.checked_sub(1) else {
+        return false;
+    };
+    let window_ms = interval_secs.saturating_mul(6).max(60).saturating_mul(1_000);
+    now_mono_ms.saturating_sub(last_req_ms) < window_ms
+}
+
+/// Persists a snapshot, updates `latest_snapshot`, and then broadcasts to SSE subscribers so
+/// any client receiving a broadcast or connecting concurrently sees consistent ordering.
+async fn publish_snapshot(
+    state: &Arc<AppState>,
+    snapshot: Arc<model::HostSnapshot>,
+    new_events: Vec<model::FleetEvent>,
+) {
+    let storage = state.storage.clone();
+    let persist_snap = Arc::clone(&snapshot);
+    match tokio::task::spawn_blocking(move || storage.record_snapshot(&persist_snap)).await {
+        Ok(Err(e)) => warn!(error = %e, "failed persisting telemetry snapshot"),
+        Err(e) => warn!(error = %e, "snapshot persistence task failed"),
+        Ok(Ok(())) => {}
+    }
+
+    {
+        let mut latest = state.latest_snapshot.write().await;
+        *latest = Some(Arc::clone(&snapshot));
+    }
+
+    if state.tx.receiver_count() > 0 {
+        if let Some(ev) = BroadcastEvent::from_snapshot(&snapshot) {
+            let _ = state.tx.send(ev);
+        }
+        for fleet_ev in new_events {
+            if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Event {
+                data: fleet_ev,
+            }) {
+                let _ = state.tx.send(ev);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_gate_handles_idle_slow_pollers_and_large_intervals() {
+        // Idle host: no SSE clients and no snapshot request yet.
+        assert!(!should_collect_net_procs(false, 0, 5_000, 2));
+        // Active SSE subscriber always enables collection.
+        assert!(should_collect_net_procs(true, 0, 5_000, 2));
+
+        // Slow 30s /v1/snapshot poller stays active across the 30s gap (60s window).
+        let req_at_10s = 10_000 + 1;
+        assert!(should_collect_net_procs(false, req_at_10s, 40_000, 2));
+        // Transitions back to idle after 60s without requests.
+        assert!(!should_collect_net_procs(false, req_at_10s, 70_000, 2));
+
+        // Large sampler interval (20s) scales window to 6 * 20s = 120s so baselines form.
+        assert!(should_collect_net_procs(false, req_at_10s, 125_000, 20));
+        assert!(!should_collect_net_procs(false, req_at_10s, 130_000, 20));
+    }
+
+    #[tokio::test]
+    async fn publish_snapshot_updates_latest_before_broadcast() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-pub-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let cfg = AgentConfig {
+            db_path: db_path.clone(),
+            ..Default::default()
+        };
+        let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
+        let (tx, mut rx) = broadcast::channel::<BroadcastEvent>(8);
+        let state = Arc::new(AppState {
+            config: RwLock::new(cfg.clone()),
+            config_path: dir.join("config.toml"),
+            latest_snapshot: RwLock::new(None),
+            storage,
+            alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
+            tx,
+            sse_slots: AppState::new_sse_semaphore(),
+            started_at: Instant::now(),
+            last_snapshot_req_ms: AtomicU64::new(0),
+        });
+
+        let snap = Arc::new(model::HostSnapshot {
+            timestamp: 1_700_000_000_000,
+            host: model::HostInfo {
+                hostname: "box".into(),
+                os: model::OsKind::Macos,
+                os_version: "macOS".into(),
+                arch: "aarch64".into(),
+                uptime_secs: 10,
+                boot_id: "b1".into(),
+                cpu_model: "M4".into(),
+            },
+            cpu: model::CpuMetrics {
+                total_pct: 5.0,
+                user_pct: 4.0,
+                system_pct: 1.0,
+                iowait_pct: 0.0,
+                idle_pct: 95.0,
+                load_avg: [0.5, 0.5, 0.5],
+                cores: vec![],
+                top_processes: vec![],
+            },
+            memory: model::MemoryMetrics {
+                total_bytes: 1000,
+                used_bytes: 500,
+                used_pct: 50.0,
+                app_bytes: 500,
+                wired_bytes: 0,
+                compressed_bytes: 0,
+                cached_bytes: 0,
+                free_bytes: 500,
+                swap_used_bytes: 0,
+                swap_total_bytes: 0,
+                pressure_level: model::PressureLevel::Normal,
+                pressure_pct: 20.0,
+                psi_some_avg10: None,
+                psi_full_avg10: None,
+                top_processes: vec![],
+            },
+            disks: model::DiskMetrics {
+                primary_used_pct: 50.0,
+                total_read_bps: 0,
+                total_write_bps: 0,
+                volumes: vec![],
+                top_processes: vec![],
+            },
+            network: model::NetworkMetrics {
+                upload_bps: 0,
+                download_bps: 0,
+                interfaces: vec![],
+                top_processes: vec![],
+            },
+            active_alerts: vec![],
+        });
+
+        // Hold a read lock on latest_snapshot so publish_snapshot blocks at the write lock.
+        // If broadcast ran before updating latest_snapshot, rx would receive immediately while
+        // the read lock is still held.
+        let read_guard = state.latest_snapshot.read().await;
+        let pub_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let snap = Arc::clone(&snap);
+            async move {
+                publish_snapshot(&state, snap, Vec::new()).await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "broadcast must not fire before latest_snapshot write lock is acquired"
+        );
+        drop(read_guard);
+
+        pub_task.await.expect("publish task should finish");
+        let received = rx.try_recv().expect("subscriber should receive broadcast");
+        assert_eq!(received.event, "snapshot");
+
+        let cached = state
+            .latest_snapshot
+            .read()
+            .await
+            .clone()
+            .expect("latest_snapshot must be populated");
+        assert_eq!(cached.timestamp, snap.timestamp);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1166,18 +1166,18 @@ fn list_all_pids_into(pids: &mut Vec<i32>) {
     }
     let capacity = (estimated as usize) + 64;
     pids.resize(capacity, 0);
-    let bytes = unsafe {
+    // Apple's proc_listallpids returns the number of PIDs written (not bytes).
+    let count = unsafe {
         proc_listallpids(
             pids.as_mut_ptr() as *mut c_void,
             (pids.len() * size_of::<i32>()) as i32,
         )
     };
-    if bytes <= 0 {
+    if count <= 0 {
         pids.clear();
         return;
     }
-    let count = (bytes as usize) / size_of::<i32>();
-    pids.truncate(count.min(pids.len()));
+    pids.truncate((count as usize).min(pids.len()));
 }
 
 fn extract_proc_name_buf(bsd: &ProcBsdInfo) -> Option<[libc::c_char; 32]> {
@@ -1948,5 +1948,30 @@ brandnew.999,999999,999999,
         assert!(idle_again.snapshot.network.top_processes.is_empty());
         assert!(col.last_nettop_attempt.is_none());
         assert!(col.prev_nettop.is_empty());
+    }
+
+    #[test]
+    fn list_all_pids_into_returns_full_process_list_including_self() {
+        let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        assert!(estimated > 0);
+        let mut pids = Vec::new();
+        list_all_pids_into(&mut pids);
+        let self_pid = std::process::id() as i32;
+        assert!(
+            pids.contains(&self_pid),
+            "expected current PID {self_pid} in returned PID list (len={})",
+            pids.len()
+        );
+        assert!(
+            pids.contains(&1),
+            "expected launchd PID 1 in returned PID list (len={})",
+            pids.len()
+        );
+        // Catch regressions that accidentally divide proc_listallpids's PID count by sizeof(i32).
+        assert!(
+            pids.len() * 2 >= estimated as usize,
+            "expected ~{estimated} PIDs, got only {}",
+            pids.len()
+        );
     }
 }

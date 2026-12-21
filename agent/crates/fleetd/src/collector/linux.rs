@@ -331,26 +331,10 @@ impl LinuxCollector {
             b.total_bps.cmp(&a.total_bps)
         });
 
-        let mut pid_user_cache: HashMap<u32, String> = HashMap::new();
-        let resolve_proc_user = |pid: u32,
-                                 pid_users: &mut HashMap<u32, String>,
-                                 uid_cache: &mut HashMap<u32, String>|
-         -> String {
-            if let Some(u) = pid_users.get(&pid) {
-                return u.clone();
-            }
-            let proc_dir = Path::new("/proc").join(pid.to_string());
-            let user = read_proc_uid(&proc_dir)
-                .map(|uid| resolve_uid(uid_cache, uid))
-                .unwrap_or_default();
-            pid_users.insert(pid, user.clone());
-            user
-        };
-
         let cpu_list = cpu_candidates
             .into_iter()
             .map(|c| ProcessCpu {
-                user: resolve_proc_user(c.pid, &mut pid_user_cache, &mut self.uid_cache),
+                user: resolve_linux_proc_user(&mut self.uid_cache, c.pid),
                 pid: c.pid,
                 name: c.name,
                 cpu_pct: c.cpu_pct,
@@ -365,7 +349,7 @@ impl LinuxCollector {
                     .ok()
                     .and_then(|s| s.trim().parse::<i32>().ok());
                 ProcessMemory {
-                    user: resolve_proc_user(c.pid, &mut pid_user_cache, &mut self.uid_cache),
+                    user: resolve_linux_proc_user(&mut self.uid_cache, c.pid),
                     pid: c.pid,
                     name: c.name,
                     memory_bytes: c.memory_bytes,
@@ -377,7 +361,7 @@ impl LinuxCollector {
         let disk_list = disk_candidates
             .into_iter()
             .map(|c| ProcessDiskIo {
-                user: resolve_proc_user(c.pid, &mut pid_user_cache, &mut self.uid_cache),
+                user: resolve_linux_proc_user(&mut self.uid_cache, c.pid),
                 pid: c.pid,
                 name: c.name,
                 read_bps: c.read_bps,
@@ -733,10 +717,7 @@ impl LinuxCollector {
                     .get(&pid)
                     .cloned()
                     .unwrap_or_else(|| pid.to_string());
-                let proc_dir = Path::new("/proc").join(pid.to_string());
-                let user = read_proc_uid(&proc_dir)
-                    .map(|uid| resolve_uid(&mut self.uid_cache, uid))
-                    .unwrap_or_default();
+                let user = resolve_linux_proc_user(&mut self.uid_cache, pid);
                 ProcessNetIo {
                     pid,
                     name,
@@ -876,17 +857,24 @@ fn read_linux_loadavg() -> [f64; 3] {
 fn parse_proc_stat(stat: &str) -> Option<(String, u64, u64, u64)> {
     let l = stat.find('(')?;
     let r = stat.rfind(')')?;
-    if r <= l || r + 2 > stat.len() {
+    if r <= l {
         return None;
     }
     let name = stat[l + 1..r].to_string();
-    let mut fields = stat[r + 2..].split_whitespace();
+    let mut fields = stat[r + 1..].strip_prefix(' ')?.split_whitespace();
     // Fields after ')': index 0 is state (field 3), utime is index 11, stime is index 12,
     // rss is index 21.
     let utime = fields.nth(11)?.parse::<u64>().ok()?;
     let stime = fields.next()?.parse::<u64>().ok()?;
     let rss = fields.nth(8)?.parse::<i64>().ok()?.max(0) as u64;
     Some((name, utime, stime, rss))
+}
+
+fn resolve_linux_proc_user(uid_cache: &mut HashMap<u32, String>, pid: u32) -> String {
+    let proc_dir = Path::new("/proc").join(pid.to_string());
+    read_proc_uid(&proc_dir)
+        .map(|uid| resolve_uid(uid_cache, uid))
+        .unwrap_or_default()
 }
 
 fn read_proc_uid(proc_dir: &Path) -> Option<u32> {
@@ -1367,5 +1355,25 @@ fn clamp_pct(v: f64) -> f64 {
         0.0
     } else {
         v.clamp(0.0, 100.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_stat_handles_spaces_parens_and_truncation() {
+        let line = "4210 (tmux: server (1)) S 1 4210 4210 0 -1 4194560 120 0 1 0 345 67 0 0 20 0 1 0 9999 123456 890 18446744073709551615 0 0";
+        let (name, utime, stime, rss) = parse_proc_stat(line).expect("valid stat line");
+        assert_eq!(name, "tmux: server (1)");
+        assert_eq!(utime, 345);
+        assert_eq!(stime, 67);
+        assert_eq!(rss, 890);
+
+        // Truncated or malformed bytes right after ')' must return None without panicking.
+        assert!(parse_proc_stat("42 (proc)").is_none());
+        assert!(parse_proc_stat("42 (proc)é").is_none());
+        assert!(parse_proc_stat("42 (proc) S 1").is_none());
     }
 }
