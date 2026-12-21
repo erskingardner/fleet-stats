@@ -449,21 +449,62 @@ private func makeSampleSnapshot(timestamp: Int64 = 1_732_520_000_000, cpuTotalPc
     #expect(extremeCoords.count == 2)
     #expect(ChartCurve.clampedUInt64(Double(UInt64.max) * 1.15) > 0)
     #expect(ChartCurve.clampedUInt64(.nan) == 0)
-
-    // Both Canvas charts expose VoiceOver Audio Graph descriptors with plotted series.
-    let spark = MetricSparkline(points: stepPoints, value: \.cpuPct, tint: .blue)
-    let sparkDesc = spark.makeChartDescriptor()
-    #expect(sparkDesc.series.count == 1)
-    #expect(sparkDesc.series[0].dataPoints.count == 4)
-
-    let dual = DualThroughputChart(
+    let extremeDualDesc = DualThroughputChart(
         points: extremePoints,
         primary: \.netUpBps,
         secondary: \.netDownBps,
         primaryColor: .red,
         secondaryColor: .blue
+    ).makeChartDescriptor()
+    #expect(extremeDualDesc.series.count == 2)
+
+    // Both Canvas charts expose domain-accurate VoiceOver Audio Graph descriptors and adaptive time axes.
+    let spark = MetricSparkline(points: stepPoints, value: \.cpuPct, tint: .blue, title: "CPU Usage")
+    let sparkDesc = spark.makeChartDescriptor()
+    #expect(sparkDesc.title == "CPU Usage")
+    #expect(sparkDesc.series.count == 1)
+    #expect(sparkDesc.series[0].name == "CPU Usage")
+    #expect(sparkDesc.series[0].dataPoints.count == 4)
+
+    let diskJSON = """
+    [
+      {"timestamp":1700000000000,"cpu_pct":10.0,"cpu_max_pct":10.0,"mem_used_pct":10.0,"mem_max_pct":10.0,"mem_pressure_pct":10.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":1048576,"disk_write_bps":262144,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":1700000002000,"cpu_pct":20.0,"cpu_max_pct":20.0,"mem_used_pct":20.0,"mem_max_pct":20.0,"mem_pressure_pct":20.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":2097152,"disk_write_bps":524288,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let diskPoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(diskJSON.utf8))
+    let dual = DualThroughputChart(
+        points: diskPoints,
+        primary: \.diskWriteBps,
+        secondary: \.diskReadBps,
+        primaryColor: .orange,
+        secondaryColor: .blue,
+        title: "Disk Throughput",
+        primaryLabel: "Write",
+        secondaryLabel: "Read"
     )
     let dualDesc = dual.makeChartDescriptor()
-    #expect(dualDesc.series.count == 2)
-    #expect(dualDesc.series[0].dataPoints.count == 2)
+    #expect(dualDesc.title == "Disk Throughput")
+    #expect(dualDesc.series.map(\.name) == ["Read", "Write"])
+    #expect(dualDesc.series[0].dataPoints.last?.yValue?.__number == 2_097_152)
+    #expect(dualDesc.series[1].dataPoints.last?.yValue?.__number == 524_288)
+    let summary = try #require(dualDesc.summary)
+    #expect(summary.contains("Write 512 KB/s"))
+    #expect(summary.contains("Read 2.0 MB/s"))
+    #expect(!summary.contains("Outbound"))
+    #expect(!summary.contains("Inbound"))
+
+    // Adaptive time-axis formatting distinguishes live 2s samples (seconds) and 7-day spans (dates).
+    let liveAxis = ChartCurve.timeAxisDescriptor(for: diskPoints)
+    #expect(liveAxis.valueDescriptionProvider(1_700_000_000.0) != liveAxis.valueDescriptionProvider(1_700_000_002.0))
+
+    let sevenDayJSON = """
+    [
+      {"timestamp":1700000000000,"cpu_pct":10.0,"cpu_max_pct":10.0,"mem_used_pct":10.0,"mem_max_pct":10.0,"mem_pressure_pct":10.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":1700604800000,"cpu_pct":20.0,"cpu_max_pct":20.0,"mem_used_pct":20.0,"mem_max_pct":20.0,"mem_pressure_pct":20.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let sevenDayPoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(sevenDayJSON.utf8))
+    let weekAxis = ChartCurve.timeAxisDescriptor(for: sevenDayPoints)
+    #expect(weekAxis.valueDescriptionProvider(1_700_000_000.0) != weekAxis.valueDescriptionProvider(1_700_604_800.0))
 }

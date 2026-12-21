@@ -76,7 +76,7 @@ struct CPUDetailView: View {
                 HistoryWindowPicker(selection: $window)
             }
 
-            MetricSparkline(points: points, value: \.cpuPct, tint: .blue)
+            MetricSparkline(points: points, value: \.cpuPct, tint: .blue, title: "CPU Usage")
 
             // Load averages
             HStack {
@@ -212,7 +212,8 @@ struct RAMDetailView: View {
             MetricSparkline(
                 points: points,
                 value: \.memUsedPct,
-                tint: mem.pressureLevel == .critical ? .red : (mem.pressureLevel == .warn ? .orange : .purple)
+                tint: mem.pressureLevel == .critical ? .red : (mem.pressureLevel == .warn ? .orange : .purple),
+                title: "Memory Usage"
             )
 
             VStack(alignment: .leading, spacing: 5) {
@@ -298,7 +299,10 @@ struct SSDDetailView: View {
                 primary: \.diskWriteBps,
                 secondary: \.diskReadBps,
                 primaryColor: .orange,
-                secondaryColor: .blue
+                secondaryColor: .blue,
+                title: "Disk Throughput",
+                primaryLabel: "Write",
+                secondaryLabel: "Read"
             )
 
             // Mounted Volumes (Internal + External)
@@ -444,7 +448,10 @@ struct NetworkDetailView: View {
                 primary: \.netUpBps,
                 secondary: \.netDownBps,
                 primaryColor: Color(red: 1.0, green: 0.27, blue: 0.23),
-                secondaryColor: Color(red: 0.12, green: 0.58, blue: 1.0)
+                secondaryColor: Color(red: 0.12, green: 0.58, blue: 1.0),
+                title: "Network Throughput",
+                primaryLabel: "Upload",
+                secondaryLabel: "Download"
             )
 
             // Interfaces & IP Addresses

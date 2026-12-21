@@ -15,8 +15,8 @@ public final class HostRuntimeState {
     }
     /// Granular summary properties updated only when values change so host-list pills
     /// and fleet alert badges do not re-render on every 2s telemetry snapshot.
-    public var hostOs: OsKind?
-    public var activeAlerts: [ActiveAlert] = []
+    public private(set) var hostOs: OsKind?
+    public private(set) var activeAlerts: [ActiveAlert] = []
     public var livePoints: [HistoryPoint] = []
     public var historyByWindow: [HistoryWindow: [HistoryPoint]] = [:]
     public var events: [FleetEvent] = []

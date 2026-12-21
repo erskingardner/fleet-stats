@@ -123,13 +123,21 @@ enum ChartCurve {
     static func timeAxisDescriptor(for points: [HistoryPoint]) -> AXNumericDataAxisDescriptor {
         let firstSec = Double(points.first?.timestamp ?? 0) / 1000.0
         let lastSec = Double(points.last?.timestamp ?? 0) / 1000.0
+        let span = max(0, lastSec - firstSec)
         let upper = lastSec > firstSec ? lastSec : firstSec + 1.0
         return AXNumericDataAxisDescriptor(
             title: "Time",
             range: firstSec...upper,
             gridlinePositions: []
         ) { sec in
-            Date(timeIntervalSince1970: sec).formatted(date: .omitted, time: .shortened)
+            let date = Date(timeIntervalSince1970: sec)
+            if span < 3600 {
+                return date.formatted(date: .omitted, time: .standard)
+            } else if span >= 43_200 {
+                return date.formatted(date: .abbreviated, time: .shortened)
+            } else {
+                return date.formatted(date: .omitted, time: .shortened)
+            }
         }
     }
 }
@@ -139,17 +147,20 @@ public struct MetricSparkline: View, AXChartDescriptorRepresentable {
     public let valueKeyPath: KeyPath<HistoryPoint, Double> & Sendable
     public let tint: Color
     public var maxY: Double = 100
+    public let title: String
 
     public init(
         points: [HistoryPoint],
         value: KeyPath<HistoryPoint, Double> & Sendable,
         tint: Color,
-        maxY: Double = 100
+        maxY: Double = 100,
+        title: String = "Utilization History"
     ) {
         self.points = points
         self.valueKeyPath = value
         self.tint = tint
         self.maxY = maxY
+        self.title = title
     }
 
     nonisolated public func makeChartDescriptor() -> AXChartDescriptor {
@@ -170,13 +181,13 @@ public struct MetricSparkline: View, AXChartDescriptorRepresentable {
             )
         }
         let series = AXDataSeriesDescriptor(
-            name: "Usage",
+            name: title,
             isContinuous: true,
             dataPoints: dataPoints
         )
         let latest = points.last.map { ByteFormatters.percent($0[keyPath: valueKeyPath]) } ?? "No data"
         return AXChartDescriptor(
-            title: "Utilization History",
+            title: title,
             summary: "Latest value \(latest) across \(points.count) samples",
             xAxis: xAxis,
             yAxis: yAxis,
@@ -226,7 +237,7 @@ public struct MetricSparkline: View, AXChartDescriptorRepresentable {
         }
         .frame(height: 68)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Utilization History Chart")
+        .accessibilityLabel(title)
         .accessibilityChartDescriptor(self)
     }
 }
@@ -237,19 +248,28 @@ public struct DualThroughputChart: View, AXChartDescriptorRepresentable {
     public let secondaryValue: KeyPath<HistoryPoint, UInt64> & Sendable
     public let primaryColor: Color
     public let secondaryColor: Color
+    public let title: String
+    public let primaryLabel: String
+    public let secondaryLabel: String
 
     public init(
         points: [HistoryPoint],
         primary: KeyPath<HistoryPoint, UInt64> & Sendable,
         secondary: KeyPath<HistoryPoint, UInt64> & Sendable,
         primaryColor: Color,
-        secondaryColor: Color
+        secondaryColor: Color,
+        title: String = "Throughput History",
+        primaryLabel: String = "Primary",
+        secondaryLabel: String = "Secondary"
     ) {
         self.points = points
         self.primaryValue = primary
         self.secondaryValue = secondary
         self.primaryColor = primaryColor
         self.secondaryColor = secondaryColor
+        self.title = title
+        self.primaryLabel = primaryLabel
+        self.secondaryLabel = secondaryLabel
     }
 
     nonisolated private var maxRate: Double {
@@ -270,14 +290,14 @@ public struct DualThroughputChart: View, AXChartDescriptorRepresentable {
             ByteFormatters.compactMenuRate(ChartCurve.clampedUInt64(val))
         }
         let primarySeries = AXDataSeriesDescriptor(
-            name: "Outbound",
+            name: primaryLabel,
             isContinuous: true,
             dataPoints: points.map {
                 AXDataPoint(x: Double($0.timestamp) / 1000.0, y: Double($0[keyPath: primaryValue]))
             }
         )
         let secondarySeries = AXDataSeriesDescriptor(
-            name: "Inbound",
+            name: secondaryLabel,
             isContinuous: true,
             dataPoints: points.map {
                 AXDataPoint(x: Double($0.timestamp) / 1000.0, y: Double($0[keyPath: secondaryValue]))
@@ -286,8 +306,8 @@ public struct DualThroughputChart: View, AXChartDescriptorRepresentable {
         let latestPrimary = ByteFormatters.compactMenuRate(points.last?[keyPath: primaryValue] ?? 0)
         let latestSecondary = ByteFormatters.compactMenuRate(points.last?[keyPath: secondaryValue] ?? 0)
         return AXChartDescriptor(
-            title: "Throughput History",
-            summary: "Latest outbound \(latestPrimary), inbound \(latestSecondary) across \(points.count) samples",
+            title: title,
+            summary: "Latest \(primaryLabel) \(latestPrimary), \(secondaryLabel) \(latestSecondary) across \(points.count) samples",
             xAxis: xAxis,
             yAxis: yAxis,
             additionalAxes: [],
@@ -348,7 +368,7 @@ public struct DualThroughputChart: View, AXChartDescriptorRepresentable {
         }
         .frame(height: 68)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Throughput History Chart")
+        .accessibilityLabel(title)
         .accessibilityChartDescriptor(self)
     }
 }
