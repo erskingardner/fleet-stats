@@ -315,7 +315,8 @@ pub struct MacosCollector {
     uid_cache: HashMap<u32, String>,
     prev_disk_io: HashMap<String, (u64, u64)>,
     prev_if_bytes: HashMap<String, (u64, u64)>,
-    last_nettop_at: Option<Instant>,
+    last_nettop_attempt: Option<Instant>,
+    last_nettop_sample_at: Option<Instant>,
     prev_nettop: HashMap<u32, (u64, u64)>,
     cached_nettop_top: Vec<ProcessNetIo>,
 }
@@ -371,7 +372,8 @@ impl MacosCollector {
             uid_cache: HashMap::new(),
             prev_disk_io: HashMap::new(),
             prev_if_bytes: HashMap::new(),
-            last_nettop_at: None,
+            last_nettop_attempt: None,
+            last_nettop_sample_at: None,
             prev_nettop: HashMap::new(),
             cached_nettop_top: Vec::new(),
         }
@@ -957,14 +959,15 @@ impl MacosCollector {
 
     fn collect_nettop_top_processes(&mut self) -> Vec<ProcessNetIo> {
         let now = Instant::now();
-        if let Some(last) = self.last_nettop_at
+        if let Some(last) = self.last_nettop_attempt
             && now.duration_since(last) < NETTOP_POLL_INTERVAL
         {
             return self.cached_nettop_top.clone();
         }
+        self.last_nettop_attempt = Some(now);
 
         let Some(raw) = run_nettop_once(NETTOP_TIMEOUT) else {
-            self.last_nettop_at = Some(now);
+            self.last_nettop_sample_at = None;
             self.prev_nettop.clear();
             self.cached_nettop_top.clear();
             return Vec::new();
@@ -972,7 +975,7 @@ impl MacosCollector {
 
         let sampled_at = Instant::now();
         let current = parse_nettop_csv(&raw);
-        if let Some(prev_at) = self.last_nettop_at {
+        if let Some(prev_at) = self.last_nettop_sample_at {
             let dt_secs = sampled_at.duration_since(prev_at).as_secs_f64();
             self.cached_nettop_top = compute_nettop_rates(&self.prev_nettop, &current, dt_secs);
         }
@@ -980,7 +983,7 @@ impl MacosCollector {
             .into_iter()
             .map(|(pid, (_, bytes_in, bytes_out))| (pid, (bytes_in, bytes_out)))
             .collect();
-        self.last_nettop_at = Some(sampled_at);
+        self.last_nettop_sample_at = Some(sampled_at);
         self.cached_nettop_top.clone()
     }
 }
@@ -1417,17 +1420,22 @@ unsafe fn cf_dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
 /// prevents stdio pipe block-buffering delays and eliminates orphaned spinning children if
 /// `fleetd` crashes or receives `SIGKILL`.
 fn run_nettop_once(timeout: Duration) -> Option<String> {
-    let mut child = Command::new("/usr/bin/nettop")
-        .args([
-            "-P",
-            "-x",
-            "-n",
-            "-c",
-            "-L",
-            "1",
-            "-J",
-            "bytes_in,bytes_out",
-        ])
+    let mut cmd = Command::new("/usr/bin/nettop");
+    cmd.args([
+        "-P",
+        "-x",
+        "-n",
+        "-c",
+        "-L",
+        "1",
+        "-J",
+        "bytes_in,bytes_out",
+    ]);
+    run_command_with_open_stdin(cmd, timeout)
+}
+
+fn run_command_with_open_stdin(mut cmd: Command, timeout: Duration) -> Option<String> {
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1435,27 +1443,32 @@ fn run_nettop_once(timeout: Duration) -> Option<String> {
         .ok()?;
 
     let _stdin_guard = child.stdin.take();
-    let Some(mut stdout) = child.stdout.take() else {
+    let kill_and_reap = |child: &mut std::process::Child| -> Option<String> {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
+        None
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        return kill_and_reap(&mut child);
     };
 
     let fd = stdout.as_raw_fd();
-    unsafe {
+    let nonblock_ok = unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if !nonblock_ok {
+        drop(stdout);
+        return kill_and_reap(&mut child);
     }
 
     let deadline = Instant::now() + timeout;
     let mut out = Vec::with_capacity(4096);
     let mut buf = [0_u8; 4096];
     let mut eof = false;
-    let mut read_err = false;
 
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+    'poll: while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
         let mut pfd = libc::pollfd {
             fd,
@@ -1467,8 +1480,8 @@ fn run_nettop_once(timeout: Duration) -> Option<String> {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            read_err = true;
-            break;
+            drop(stdout);
+            return kill_and_reap(&mut child);
         }
         if rc == 0 {
             break;
@@ -1478,65 +1491,52 @@ fn run_nettop_once(timeout: Duration) -> Option<String> {
                 match stdout.read(&mut buf) {
                     Ok(0) => {
                         eof = true;
-                        break;
+                        break 'poll;
                     }
                     Ok(n) => {
                         out.extend_from_slice(&buf[..n]);
                         if out.len() > 1_048_576 {
-                            read_err = true;
-                            break;
+                            drop(stdout);
+                            return kill_and_reap(&mut child);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        read_err = true;
-                        break;
+                        drop(stdout);
+                        return kill_and_reap(&mut child);
                     }
                 }
             }
-            if eof || read_err {
-                break;
-            }
         }
         if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            read_err = true;
-            break;
+            drop(stdout);
+            return kill_and_reap(&mut child);
         }
     }
 
     drop(stdout);
+    if !eof {
+        return kill_and_reap(&mut child);
+    }
 
-    let mut exit_status = None;
-    if eof && !read_err {
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_status = Some(status);
-                    break;
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drop(_stdin_guard);
+                return status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out).into_owned());
             }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return kill_and_reap(&mut child);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return kill_and_reap(&mut child),
         }
     }
-
-    let Some(status) = exit_status else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    drop(_stdin_guard);
-
-    if !status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn parse_nettop_csv(raw: &str) -> HashMap<u32, (String, u64, u64)> {
@@ -1583,6 +1583,9 @@ fn parse_nettop_csv(raw: &str) -> HashMap<u32, (String, u64, u64)> {
     parsed
 }
 
+/// Computes approximate per-process B/s deltas between two active-socket `nettop -L 1` snapshots.
+/// Because `-L 1` reports cumulative totals for currently open sockets only, short-lived flows
+/// that close between polls are under-counted (matching Linux `SOCK_DIAG` polling).
 fn compute_nettop_rates(
     prev: &HashMap<u32, (u64, u64)>,
     current: &HashMap<u32, (String, u64, u64)>,
@@ -1674,8 +1677,12 @@ fn clamp_pct(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     const MACH_PORT_RIGHT_SEND: u32 = 0;
+
+    // Serialize tests that inspect process-wide child PIDs or Mach host-port refcounts.
+    static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     unsafe extern "C" {
         fn mach_port_get_refs(
@@ -1699,7 +1706,7 @@ mod tests {
         }
     }
 
-    fn child_nettop_pids(ppid: u32) -> Vec<i32> {
+    fn child_pids_named(ppid: u32, target_name: &str) -> Vec<i32> {
         let mut found = Vec::new();
         for pid in list_all_pids() {
             if pid <= 0 {
@@ -1715,7 +1722,7 @@ mod tests {
                     size_of::<ProcBsdInfo>() as i32,
                 )
             };
-            if got > 0 && bsd.pbi_ppid == ppid && extract_proc_name(&bsd) == "nettop" {
+            if got > 0 && bsd.pbi_ppid == ppid && extract_proc_name(&bsd) == target_name {
                 found.push(pid);
             }
         }
@@ -1724,6 +1731,7 @@ mod tests {
 
     #[test]
     fn collector_does_not_leak_nettop_child_or_host_port_refs() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let my_pid = std::process::id();
 
         // Warm up one-time macOS/IOKit lazy host-port initialization before taking the baseline.
@@ -1740,7 +1748,7 @@ mod tests {
             }
         }
 
-        let leaked_children = child_nettop_pids(my_pid);
+        let leaked_children = child_pids_named(my_pid, "nettop");
         for &pid in &leaked_children {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
@@ -1760,12 +1768,13 @@ mod tests {
 
     #[test]
     fn run_nettop_once_returns_csv_quickly_without_spinning() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let start = Instant::now();
         let raw = run_nettop_once(NETTOP_TIMEOUT)
             .expect("one-shot nettop should succeed on macOS");
         assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "one-shot nettop took unexpectedly long: {:?}",
+            start.elapsed() < NETTOP_TIMEOUT,
+            "one-shot nettop exceeded timeout budget: {:?}",
             start.elapsed()
         );
         assert!(
@@ -1773,8 +1782,30 @@ mod tests {
             "expected CSV header from nettop, got: {raw:?}"
         );
         assert!(
-            child_nettop_pids(std::process::id()).is_empty(),
+            child_pids_named(std::process::id(), "nettop").is_empty(),
             "one-shot nettop must be fully reaped before returning"
+        );
+    }
+
+    #[test]
+    fn run_command_with_open_stdin_kills_child_stalled_after_partial_output() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_millis(150);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf ',bytes_in,bytes_out,\\n'; exec /bin/sleep 30"]);
+
+        let start = Instant::now();
+        let res = run_command_with_open_stdin(cmd, timeout);
+        let elapsed = start.elapsed();
+
+        assert!(res.is_none(), "stalled child should time out and return None");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "timeout guard took too long to kill stalled child: {elapsed:?}"
+        );
+        assert!(
+            child_pids_named(std::process::id(), "sleep").is_empty(),
+            "stalled child must be killed and reaped on timeout"
         );
     }
 

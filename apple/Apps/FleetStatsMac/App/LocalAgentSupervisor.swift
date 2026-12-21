@@ -98,7 +98,6 @@ final class LocalAgentSupervisor {
                 }
                 if proc.isRunning {
                     Darwin.kill(pid, SIGKILL)
-                    proc.waitUntilExit()
                 }
             }
         }
@@ -198,12 +197,11 @@ final class LocalAgentSupervisor {
         launchGeneration &+= 1
         let generation = launchGeneration
 
-        proc.terminationHandler = { [weak self] terminated in
+        proc.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self,
                       self.shouldRun,
                       self.launchGeneration == generation,
-                      self.process === terminated,
                       let hostID = self.lastHostID else { return }
                 self.process = nil
                 self.pendingRestartTask?.cancel()
