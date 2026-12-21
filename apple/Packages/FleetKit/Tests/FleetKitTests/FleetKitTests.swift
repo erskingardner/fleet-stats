@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import Observation
+import SwiftUI
 import Testing
 @testable import FleetKit
 
@@ -373,4 +375,136 @@ private func makeSampleSnapshot(timestamp: Int64 = 1_732_520_000_000, cpuTotalPc
     #expect(tokens.callCount >= 2)
     #expect(store.states[host.id]?.snapshot?.host.hostname == "linux-tower")
     #expect(store.states[host.id]?.livePoints.count == 1)
+}
+
+@Test @MainActor func hostRuntimeStateSkipsNotificationsWhenSummaryFieldsAreUnchanged() throws {
+    let state = HostRuntimeState()
+    let snap1 = try makeSampleSnapshot(timestamp: 1_700_000_000_000, cpuTotalPct: 20.0)
+    state.snapshot = snap1
+    #expect(state.hostOs == .linux)
+    #expect(state.activeAlerts.isEmpty)
+
+    // A second snapshot with different CPU telemetry but identical OS and activeAlerts must NOT
+    // trigger Observation notifications for hostOs, activeAlerts, or highestAlertSeverity.
+    final class Flag: @unchecked Sendable { var fired = false }
+    let unchangedFlag = Flag()
+    withObservationTracking {
+        _ = state.hostOs
+        _ = state.activeAlerts
+        _ = state.highestAlertSeverity
+    } onChange: {
+        unchangedFlag.fired = true
+    }
+
+    let snap2 = try makeSampleSnapshot(timestamp: 1_700_000_002_000, cpuTotalPct: 75.0)
+    state.snapshot = snap2
+    #expect(!unchangedFlag.fired)
+
+    // An actual alert change MUST notify observers.
+    let alertFlag = Flag()
+    withObservationTracking {
+        _ = state.activeAlerts
+        _ = state.highestAlertSeverity
+    } onChange: {
+        alertFlag.fired = true
+    }
+
+    let alertSnapJSON = sampleSnapshotJSON(timestamp: 1_700_000_004_000).replacingOccurrences(
+        of: "\"active_alerts\": []",
+        with: "\"active_alerts\": [{\"id\":\"cpu\",\"metric\":\"cpu\",\"severity\":\"critical\",\"title\":\"High CPU\",\"detail\":\"99%\",\"value\":99.0,\"threshold\":97.0,\"triggered_at\":1700000004000,\"top_process\":\"cargo\"}]"
+    )
+    state.snapshot = try FleetJSON.makeDecoder().decode(HostSnapshot.self, from: Data(alertSnapJSON.utf8))
+    #expect(alertFlag.fired)
+    #expect(state.activeAlerts.count == 1)
+    #expect(state.highestAlertSeverity == .critical)
+}
+
+@Test @MainActor func chartCurveClampsMonotoneSplinesHandlesExtremesAndExposesAccessibility() throws {
+    let plotRect = CGRect(x: 0, y: 5, width: 300, height: 58)
+    let stepJSON = """
+    [
+      {"timestamp":1000,"cpu_pct":0.0,"cpu_max_pct":0.0,"mem_used_pct":0.0,"mem_max_pct":0.0,"mem_pressure_pct":0.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":2000,"cpu_pct":0.0,"cpu_max_pct":0.0,"mem_used_pct":0.0,"mem_max_pct":0.0,"mem_pressure_pct":0.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":3000,"cpu_pct":100.0,"cpu_max_pct":100.0,"mem_used_pct":100.0,"mem_max_pct":100.0,"mem_pressure_pct":100.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":4000,"cpu_pct":100.0,"cpu_max_pct":100.0,"mem_used_pct":100.0,"mem_max_pct":100.0,"mem_pressure_pct":100.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let stepPoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(stepJSON.utf8))
+    let coords = ChartCurve.plotPoints(from: stepPoints, maxY: 100, plotRect: plotRect, value: \.cpuPct)
+    let path = ChartCurve.monotonePath(through: coords)
+    // Fritsch-Carlson clamping must never push Bezier control points outside the plot bounds.
+    let bounds = path.boundingRect
+    #expect(bounds.minY >= plotRect.minY - 0.01)
+    #expect(bounds.maxY <= plotRect.maxY + 0.01)
+
+    // Extreme Int64 timestamps and UInt64.max throughput values must never overflow or trap.
+    let extremeJSON = """
+    [
+      {"timestamp":\(Int64.min),"cpu_pct":10.0,"cpu_max_pct":10.0,"mem_used_pct":10.0,"mem_max_pct":10.0,"mem_pressure_pct":10.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":\(UInt64.max),"disk_write_bps":\(UInt64.max),"net_up_bps":\(UInt64.max),"net_down_bps":\(UInt64.max),"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":\(Int64.max),"cpu_pct":90.0,"cpu_max_pct":90.0,"mem_used_pct":90.0,"mem_max_pct":90.0,"mem_pressure_pct":90.0,"swap_used_pct":0.0,"disk_primary_pct":0.0,"disk_read_bps":\(UInt64.max),"disk_write_bps":\(UInt64.max),"net_up_bps":\(UInt64.max),"net_down_bps":\(UInt64.max),"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let extremePoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(extremeJSON.utf8))
+    let extremeCoords = ChartCurve.plotPoints(from: extremePoints, maxY: 100, plotRect: plotRect, value: \.cpuPct)
+    #expect(extremeCoords.count == 2)
+    #expect(ChartCurve.clampedUInt64(Double(UInt64.max) * 1.15) > 0)
+    #expect(ChartCurve.clampedUInt64(.nan) == 0)
+    let extremeDualDesc = DualThroughputChart(
+        points: extremePoints,
+        primary: \.netUpBps,
+        secondary: \.netDownBps,
+        primaryColor: .red,
+        secondaryColor: .blue
+    ).makeChartDescriptor()
+    #expect(extremeDualDesc.series.count == 2)
+
+    // Both Canvas charts expose domain-accurate VoiceOver Audio Graph descriptors and adaptive time axes.
+    let spark = MetricSparkline(points: stepPoints, value: \.cpuPct, tint: .blue, title: "CPU Usage")
+    let sparkDesc = spark.makeChartDescriptor()
+    #expect(sparkDesc.title == "CPU Usage")
+    #expect(sparkDesc.series.count == 1)
+    #expect(sparkDesc.series[0].name == "CPU Usage")
+    #expect(sparkDesc.series[0].dataPoints.count == 4)
+
+    let diskJSON = """
+    [
+      {"timestamp":1700000000000,"cpu_pct":10.0,"cpu_max_pct":10.0,"mem_used_pct":10.0,"mem_max_pct":10.0,"mem_pressure_pct":10.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":1048576,"disk_write_bps":262144,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":1700000002000,"cpu_pct":20.0,"cpu_max_pct":20.0,"mem_used_pct":20.0,"mem_max_pct":20.0,"mem_pressure_pct":20.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":2097152,"disk_write_bps":524288,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let diskPoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(diskJSON.utf8))
+    let dual = DualThroughputChart(
+        points: diskPoints,
+        primary: \.diskWriteBps,
+        secondary: \.diskReadBps,
+        primaryColor: .orange,
+        secondaryColor: .blue,
+        title: "Disk Throughput",
+        primaryLabel: "Write",
+        secondaryLabel: "Read"
+    )
+    let dualDesc = dual.makeChartDescriptor()
+    #expect(dualDesc.title == "Disk Throughput")
+    #expect(dualDesc.series.map(\.name) == ["Read", "Write"])
+    #expect(dualDesc.series[0].dataPoints.last?.yValue?.__number == 2_097_152)
+    #expect(dualDesc.series[1].dataPoints.last?.yValue?.__number == 524_288)
+    let summary = try #require(dualDesc.summary)
+    #expect(summary.contains("Write 512 KB/s"))
+    #expect(summary.contains("Read 2.0 MB/s"))
+    #expect(!summary.contains("Outbound"))
+    #expect(!summary.contains("Inbound"))
+
+    // Adaptive time-axis formatting distinguishes live 2s samples (seconds) and 7-day spans (dates).
+    let liveAxis = ChartCurve.timeAxisDescriptor(for: diskPoints)
+    #expect(liveAxis.valueDescriptionProvider(1_700_000_000.0) != liveAxis.valueDescriptionProvider(1_700_000_002.0))
+
+    let sevenDayJSON = """
+    [
+      {"timestamp":1700000000000,"cpu_pct":10.0,"cpu_max_pct":10.0,"mem_used_pct":10.0,"mem_max_pct":10.0,"mem_pressure_pct":10.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null},
+      {"timestamp":1700604800000,"cpu_pct":20.0,"cpu_max_pct":20.0,"mem_used_pct":20.0,"mem_max_pct":20.0,"mem_pressure_pct":20.0,"swap_used_pct":0.0,"disk_primary_pct":50.0,"disk_read_bps":0,"disk_write_bps":0,"net_up_bps":0,"net_down_bps":0,"top_cpu_proc":null,"top_mem_proc":null}
+    ]
+    """
+    let sevenDayPoints = try FleetJSON.makeDecoder().decode([HistoryPoint].self, from: Data(sevenDayJSON.utf8))
+    let weekAxis = ChartCurve.timeAxisDescriptor(for: sevenDayPoints)
+    #expect(weekAxis.valueDescriptionProvider(1_700_000_000.0) != weekAxis.valueDescriptionProvider(1_700_604_800.0))
 }
