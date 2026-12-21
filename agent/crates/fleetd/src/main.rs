@@ -7,16 +7,20 @@ mod storage;
 
 use alerts::AlertEngine;
 use clap::{Parser, Subcommand};
-use config::{AgentConfig, default_config_path, resolve_bind_addresses};
+use config::{
+    AgentConfig, bind_spec_uses_tailscale, default_config_path, is_tailscale_ip,
+    resolve_bind_addresses,
+};
 use model::StreamMessage;
 use server::{AppState, BroadcastEvent};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use storage::Storage;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
 use tracing::{error, info, warn};
 
 #[derive(Parser)]
@@ -219,7 +223,9 @@ async fn run_server(
     let _ = platform_collector.collect(false);
 
     let (tx, _) = broadcast::channel::<BroadcastEvent>(64);
-    let bind_addrs = resolve_bind_addresses(&cfg.bind);
+    let bind_spec = cfg.bind.clone();
+    let uses_tailscale = bind_spec_uses_tailscale(&bind_spec);
+    let initial_addrs = resolve_bind_addresses(&bind_spec);
     let tailscale_only = cfg.tailscale_only;
     let auth_mode = if cfg.token.trim().is_empty() {
         "tailscale-trust"
@@ -283,59 +289,161 @@ async fn run_server(
         }
     });
 
-    let mut listeners = Vec::new();
-    for addr in &bind_addrs {
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(l) => {
-                info!(
-                    bind = %addr,
-                    tailscale_only = tailscale_only,
-                    auth = auth_mode,
-                    version = env!("CARGO_PKG_VERSION"),
-                    "fleetd listening"
-                );
-                listeners.push(l);
-            }
-            Err(e) => {
-                warn!(bind = %addr, error = %e, "failed binding address");
-            }
+    let mut listeners = ListenerManager::new(state.clone(), tailscale_only, auth_mode);
+    listeners.reconcile(&initial_addrs).await;
+
+    if listeners.active_count() == 0 {
+        if uses_tailscale && initial_addrs.is_empty() {
+            warn!(
+                bind = %bind_spec,
+                "no Tailscale interface IP available yet; waiting for interface to come up"
+            );
+        } else {
+            return Err(format!("failed binding any address from {initial_addrs:?}"));
         }
     }
 
-    if listeners.is_empty() {
-        return Err(format!("failed binding any address from {bind_addrs:?}"));
-    }
-
-    let (shutdown_tx, _) = broadcast::channel::<()>(1);
-    let mut handles = Vec::new();
-    for listener in listeners {
-        let app = server::router(state.clone());
-        let mut rx = shutdown_tx.subscribe();
-        handles.push(tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = rx.recv().await;
-            })
-            .await
-            .map_err(|e| format!("server error: {e}"))
-        }));
-    }
-
-    shutdown_signal(parent_pid).await;
-    let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_millis(300), async {
-        for h in handles {
-            let _ = h.await;
+    // When bound via `tailscale:` / `tailscale-only:`, reconcile listeners periodically so
+    // Tailscale IPs assigned after boot (or after a tailscaled restart) bind automatically.
+    if uses_tailscale {
+        let shutdown = shutdown_signal(parent_pid);
+        tokio::pin!(shutdown);
+        loop {
+            let poll_delay = if listeners.has_bound_tailscale_ip() {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(2)
+            };
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = tokio::time::sleep(poll_delay) => {
+                    let desired = resolve_bind_addresses(&bind_spec);
+                    listeners.reconcile(&desired).await;
+                }
+            }
         }
-    })
-    .await;
+    } else {
+        shutdown_signal(parent_pid).await;
+    }
 
+    listeners.shutdown_all().await;
     storage.mark_clean_shutdown();
     info!("fleetd shut down cleanly");
     Ok(())
+}
+
+struct ActiveListener {
+    shutdown_tx: oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+struct ListenerManager {
+    active: HashMap<String, ActiveListener>,
+    last_errors: HashMap<String, String>,
+    state: Arc<AppState>,
+    tailscale_only: bool,
+    auth_mode: &'static str,
+}
+
+impl ListenerManager {
+    fn new(state: Arc<AppState>, tailscale_only: bool, auth_mode: &'static str) -> Self {
+        Self {
+            active: HashMap::new(),
+            last_errors: HashMap::new(),
+            state,
+            tailscale_only,
+            auth_mode,
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    fn has_bound_tailscale_ip(&self) -> bool {
+        self.active
+            .keys()
+            .any(|addr| addr.parse::<SocketAddr>().is_ok_and(|sa| is_tailscale_ip(sa.ip())))
+    }
+
+    async fn reconcile(&mut self, desired: &[String]) {
+        let desired_set: HashSet<&str> = desired.iter().map(String::as_str).collect();
+
+        // Stop listeners for removed addresses and prune any server task that exited.
+        let to_remove: Vec<String> = self
+            .active
+            .iter()
+            .filter(|(addr, entry)| !desired_set.contains(addr.as_str()) || entry.handle.is_finished())
+            .map(|(addr, _)| addr.clone())
+            .collect();
+
+        for addr in to_remove {
+            if let Some(entry) = self.active.remove(&addr) {
+                if !entry.handle.is_finished() {
+                    info!(bind = %addr, "stopping listener for removed address");
+                    let _ = entry.shutdown_tx.send(());
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), entry.handle).await;
+            }
+        }
+
+        self.last_errors
+            .retain(|addr, _| desired_set.contains(addr.as_str()));
+
+        for addr in desired {
+            if self.active.contains_key(addr) {
+                continue;
+            }
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    self.last_errors.remove(addr);
+                    info!(
+                        bind = %addr,
+                        tailscale_only = self.tailscale_only,
+                        auth = self.auth_mode,
+                        version = env!("CARGO_PKG_VERSION"),
+                        "fleetd listening"
+                    );
+                    let app = server::router(self.state.clone());
+                    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                    let handle = tokio::spawn(async move {
+                        axum::serve(
+                            listener,
+                            app.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await
+                        .map_err(|e| format!("server error: {e}"))
+                    });
+                    self.active
+                        .insert(addr.clone(), ActiveListener { shutdown_tx, handle });
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if self.last_errors.get(addr).map(String::as_str) != Some(msg.as_str()) {
+                        warn!(bind = %addr, error = %msg, "failed binding address");
+                        self.last_errors.insert(addr.clone(), msg);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn shutdown_all(mut self) {
+        let mut handles = Vec::with_capacity(self.active.len());
+        for (_, entry) in self.active.drain() {
+            let _ = entry.shutdown_tx.send(());
+            handles.push(entry.handle);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+    }
 }
 
 async fn shutdown_signal(parent_pid: Option<i32>) {
@@ -568,6 +676,71 @@ mod tests {
             .expect("latest_snapshot must be populated");
         assert_eq!(cached.timestamp, snap.timestamp);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn listener_manager_reconciles_added_and_removed_addresses() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-listen-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let cfg = AgentConfig {
+            db_path: db_path.clone(),
+            ..Default::default()
+        };
+        let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
+        let (tx, _) = broadcast::channel::<BroadcastEvent>(8);
+        let state = Arc::new(AppState {
+            config: RwLock::new(cfg.clone()),
+            config_path: dir.join("config.toml"),
+            latest_snapshot: RwLock::new(None),
+            storage,
+            alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
+            tx,
+            sse_slots: AppState::new_sse_semaphore(),
+            started_at: Instant::now(),
+            last_snapshot_req_ms: AtomicU64::new(0),
+        });
+
+        // Reserve two free ephemeral loopback ports, then release them for ListenerManager.
+        let p1 = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let p2 = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let addr1 = p1.to_string();
+        let addr2 = p2.to_string();
+
+        let mut mgr = ListenerManager::new(state, true, "tailscale-trust");
+
+        // Initial boot: only loopback address exists.
+        mgr.reconcile(std::slice::from_ref(&addr1)).await;
+        assert_eq!(mgr.active_count(), 1);
+        assert!(tokio::net::TcpStream::connect(&addr1).await.is_ok());
+
+        // Tailscale interface comes up later: second address binds without disrupting the first.
+        mgr.reconcile(&[addr1.clone(), addr2.clone()]).await;
+        assert_eq!(mgr.active_count(), 2);
+        assert!(tokio::net::TcpStream::connect(&addr1).await.is_ok());
+        assert!(tokio::net::TcpStream::connect(&addr2).await.is_ok());
+
+        // Interface goes away: second listener shuts down cleanly while first keeps serving.
+        mgr.reconcile(std::slice::from_ref(&addr1)).await;
+        assert_eq!(mgr.active_count(), 1);
+        assert!(tokio::net::TcpStream::connect(&addr1).await.is_ok());
+        assert!(
+            std::net::TcpListener::bind(&addr2).is_ok(),
+            "removed listener socket should be released"
+        );
+
+        mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

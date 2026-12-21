@@ -142,6 +142,27 @@ pub fn is_tailscale_ipv6(ip: Ipv6Addr) -> bool {
     seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
 }
 
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_tailscale_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_tailscale_ipv4(mapped);
+            }
+            is_tailscale_ipv6(v6)
+        }
+    }
+}
+
+/// Returns true when the configured `bind` spec asks for dynamic Tailscale interface binding
+/// (`tailscale:<port>` or `tailscale-only:<port>`).
+pub fn bind_spec_uses_tailscale(bind: &str) -> bool {
+    bind.split(',').any(|raw_part| {
+        let part = raw_part.trim();
+        part.starts_with("tailscale:") || part.starts_with("tailscale-only:")
+    })
+}
+
 pub fn is_allowed_peer_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || is_tailscale_ipv4(v4),
@@ -370,5 +391,21 @@ mod tests {
         assert!(!is_allowed_host_header("192.168.1.5:9470"));
         assert!(!is_allowed_host_header("10.0.0.5:9470"));
         assert!(!is_allowed_host_header(""));
+    }
+
+    #[test]
+    fn tailscale_bind_spec_and_ip_detection() {
+        assert!(bind_spec_uses_tailscale("tailscale:9470"));
+        assert!(bind_spec_uses_tailscale("tailscale-only:9470"));
+        assert!(bind_spec_uses_tailscale("127.0.0.1:9471, tailscale-only:9470"));
+        assert!(!bind_spec_uses_tailscale("127.0.0.1:9470"));
+        assert!(!bind_spec_uses_tailscale("100.121.52.3:9470"));
+
+        assert!(is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(100, 121, 52, 3))));
+        assert!(is_tailscale_ip(IpAddr::V6(
+            "fd7a:115c:a1e0::e034:3403".parse().unwrap()
+        )));
+        assert!(!is_tailscale_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
     }
 }
