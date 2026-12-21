@@ -96,14 +96,12 @@ final class AppUpdater {
     }
 
     init() {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpCookieStorage = nil
-        cfg.httpShouldSetCookies = false
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(
+            configuration: FleetClient.makeSessionConfiguration(
+                requestTimeout: 15,
+                resourceTimeout: 30
+            )
+        )
 
         let d = UserDefaults.standard
         if d.object(forKey: "updater.autoCheck") == nil {
@@ -114,10 +112,6 @@ final class AppUpdater {
             self.lastCheckedAt = Date(timeIntervalSince1970: ts)
         }
         self.dismissedVersionTag = d.string(forKey: "updater.dismissedTag")
-    }
-
-    deinit {
-        session.finishTasksAndInvalidate()
     }
 
     func startBackgroundChecks() {

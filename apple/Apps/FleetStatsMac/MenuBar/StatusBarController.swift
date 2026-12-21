@@ -57,6 +57,9 @@ private struct MenuBarStripRenderState: Equatable, Sendable {
 /// scale and light/dark menu bar appearance without additive vibrancy artifacts.
 private enum MenuBarStripRenderer {
     static let barHeight: CGFloat = 22
+    // Matches macOS NSStatusItem.variableLength horizontal padding (8 pt per side)
+    // so using a fixed statusItem.length preserves exact visual width without AutoLayout churn.
+    static let statusItemHorizontalPadding: CGFloat = 16
     private static let fallbackWidth: CGFloat = 22
 
     private struct Palette {
@@ -454,7 +457,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     func rebuildStripView() {
         stripConfig = MenuBarStripConfig.load()
         statusItem.length = MenuBarStripRenderer.contentWidth(for: stripConfig)
-            + MenuBarStripView.horizontalPadding * 2
+            + MenuBarStripRenderer.statusItemHorizontalPadding
         renderStrip(snapshot: store.localSnapshot, force: true)
     }
 
@@ -623,8 +626,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         stopEventMonitor()
         // Tear down the SwiftUI hosting controller while closed so PopoverRootView,
         // Swift Charts, and AttributeGraph stop consuming CPU and RAM every 2s.
-        if !popover.isShown {
-            popover.contentViewController = nil
-        }
+        popover.contentViewController = nil
     }
 }

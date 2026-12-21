@@ -37,12 +37,7 @@ public final class FleetClient: Sendable {
         self.streamSession = URLSession(configuration: scfg)
     }
 
-    deinit {
-        session.finishTasksAndInvalidate()
-        streamSession.finishTasksAndInvalidate()
-    }
-
-    static func makeSessionConfiguration(
+    public static func makeSessionConfiguration(
         requestTimeout: TimeInterval,
         resourceTimeout: TimeInterval
     ) -> URLSessionConfiguration {

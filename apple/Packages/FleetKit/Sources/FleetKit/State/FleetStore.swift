@@ -28,6 +28,26 @@ public final class HostRuntimeState {
         }
         return historyByWindow[window] ?? livePoints
     }
+
+    /// Merges server-fetched live history with any already-streamed points, preserving live
+    /// samples on timestamp collisions, sorting ascending, and enforcing the live point cap.
+    func mergeLiveHistory(_ fetched: [HistoryPoint], maxCount: Int = 240) {
+        guard !fetched.isEmpty else { return }
+        var byTimestamp: [Int64: HistoryPoint] = Dictionary(
+            minimumCapacity: fetched.count + livePoints.count
+        )
+        for pt in fetched {
+            byTimestamp[pt.timestamp] = pt
+        }
+        for pt in livePoints {
+            byTimestamp[pt.timestamp] = pt
+        }
+        var merged = byTimestamp.values.sorted { $0.timestamp < $1.timestamp }
+        if merged.count > maxCount {
+            merged.removeFirst(merged.count - maxCount)
+        }
+        livePoints = merged
+    }
 }
 
 public struct FleetNotificationPayload: Sendable {
@@ -57,15 +77,33 @@ public final class FleetStore {
     public var onNotification: (@Sendable (FleetNotificationPayload) -> Void)?
 
     private let client = FleetClient()
+    private let tokenLoader: @Sendable (UUID) -> String?
+    private let unauthorizedRetryDelay: Duration
     private var streamTasks: [UUID: Task<Void, Never>] = [:]
     private var offlineNotified: Set<UUID> = []
     private var seenEventIDs: [UUID: Set<Int64>] = [:]
     private let hostsDefaultsKey = "com.fleetstats.hosts.v1"
     private let clearedDefaultsKey = "com.fleetstats.clearedBeforeMs.v1"
 
-    public init() {
-        loadSavedHosts()
-        loadClearedWatermarks()
+    public convenience init() {
+        self.init(
+            loadSavedData: true,
+            tokenLoader: KeychainStore.loadToken,
+            unauthorizedRetryDelay: .seconds(10)
+        )
+    }
+
+    init(
+        loadSavedData: Bool,
+        tokenLoader: @escaping @Sendable (UUID) -> String?,
+        unauthorizedRetryDelay: Duration
+    ) {
+        self.tokenLoader = tokenLoader
+        self.unauthorizedRetryDelay = unauthorizedRetryDelay
+        if loadSavedData {
+            loadSavedHosts()
+            loadClearedWatermarks()
+        }
     }
 
     public var localHost: FleetHostConfig? {
@@ -283,7 +321,7 @@ public final class FleetStore {
     public func refreshHealth(for hostID: UUID) async {
         guard let host = hosts.first(where: { $0.id == hostID }),
               let state = states[hostID] else { return }
-        let token = KeychainStore.loadToken(for: hostID) ?? ""
+        let token = tokenLoader(hostID) ?? ""
         if let health = try? await client.fetchHealth(host: host, token: token) {
             state.agentVersion = health.version
         }
@@ -292,13 +330,11 @@ public final class FleetStore {
     public func refreshHistory(for hostID: UUID, window: HistoryWindow) async {
         guard let host = hosts.first(where: { $0.id == hostID }),
               let state = states[hostID] else { return }
-        let token = KeychainStore.loadToken(for: hostID) ?? ""
+        let token = tokenLoader(hostID) ?? ""
         do {
             let resp = try await client.fetchHistory(host: host, token: token, window: window)
             if window == .live {
-                if state.livePoints.isEmpty {
-                    state.livePoints = resp.points
-                }
+                state.mergeLiveHistory(resp.points)
             } else {
                 state.historyByWindow[window] = resp.points
             }
@@ -310,7 +346,7 @@ public final class FleetStore {
     public func refreshEvents(for hostID: UUID) async {
         guard let host = hosts.first(where: { $0.id == hostID }),
               let state = states[hostID] else { return }
-        let token = KeychainStore.loadToken(for: hostID) ?? ""
+        let token = tokenLoader(hostID) ?? ""
         do {
             let fetched = try await client.fetchEvents(host: host, token: token, limit: 80)
             state.events = fetched
@@ -322,7 +358,7 @@ public final class FleetStore {
 
     public func loadAlertConfig(for hostID: UUID) async -> AlertConfig? {
         guard let host = hosts.first(where: { $0.id == hostID }) else { return nil }
-        let token = KeychainStore.loadToken(for: hostID) ?? ""
+        let token = tokenLoader(hostID) ?? ""
         if let cfg = try? await client.fetchAlertConfig(host: host, token: token) {
             states[hostID]?.alertConfig = cfg
             return cfg
@@ -332,7 +368,7 @@ public final class FleetStore {
 
     public func saveAlertConfig(_ config: AlertConfig, for hostID: UUID) async throws {
         guard let host = hosts.first(where: { $0.id == hostID }) else { return }
-        let token = KeychainStore.loadToken(for: hostID) ?? ""
+        let token = tokenLoader(hostID) ?? ""
         let saved = try await client.updateAlertConfig(host: host, token: token, config: config)
         states[hostID]?.alertConfig = saved
     }
@@ -347,9 +383,9 @@ public final class FleetStore {
     private func startStreaming(host: FleetHostConfig) {
         stopStreaming(hostID: host.id)
         let hostID = host.id
-        // Load token once per stream lifecycle instead of hitting Keychain IPC on every reconnect retry.
-        // Any token change in ensureLocalHost/updateHost restarts the stream.
-        let token = KeychainStore.loadToken(for: hostID) ?? ""
+        // Cache the token across ordinary network retries to avoid repeated Keychain IPC on
+        // offline hosts; reload on 401 unauthorized so transient Keychain locks recover.
+        var token = tokenLoader(hostID) ?? ""
         streamTasks[hostID] = Task { [weak self] in
             var backoffSecs: UInt64 = 1
             while !Task.isCancelled {
@@ -357,39 +393,47 @@ public final class FleetStore {
                 guard let currentHost = self.hosts.first(where: { $0.id == hostID && $0.enabled }) else {
                     return
                 }
-                var seedTask: Task<Void, Never>?
-                defer { seedTask?.cancel() }
 
+                var retryDelay: Duration = .seconds(backoffSecs)
+                var shouldAdvanceBackoff = true
                 do {
-                    for try await msg in self.client.stream(host: currentHost, token: token) {
-                        if Task.isCancelled { return }
-                        backoffSecs = 1
-                        // Seed agent version, recent history & events only after the stream connects,
-                        // avoiding 3 doomed HTTP requests per reconnect tick on offline hosts.
-                        if seedTask == nil {
-                            seedTask = Task { [weak self] in
-                                await self?.refreshHealth(for: hostID)
-                                await self?.refreshHistory(for: hostID, window: .live)
-                                await self?.refreshEvents(for: hostID)
+                    var seedTask: Task<Void, Never>?
+                    defer { seedTask?.cancel() }
+
+                    do {
+                        for try await msg in self.client.stream(host: currentHost, token: token) {
+                            if Task.isCancelled { return }
+                            backoffSecs = 1
+                            // Seed agent version, recent history & events only after the stream connects,
+                            // avoiding 3 doomed HTTP requests per reconnect tick on offline hosts.
+                            if seedTask == nil {
+                                seedTask = Task { [weak self] in
+                                    await self?.refreshHealth(for: hostID)
+                                    await self?.refreshHistory(for: hostID, window: .live)
+                                    await self?.refreshEvents(for: hostID)
+                                }
                             }
+                            self.handleStreamMessage(msg, for: currentHost)
                         }
-                        self.handleStreamMessage(msg, for: currentHost)
+                        // Stream ended cleanly; reconnect shortly
+                        self.markDisconnected(host: currentHost, reason: "Connection closed")
+                        retryDelay = .seconds(backoffSecs)
+                    } catch FleetClientError.unauthorized {
+                        self.states[hostID]?.status = .unauthorized
+                        token = self.tokenLoader(hostID) ?? ""
+                        retryDelay = self.unauthorizedRetryDelay
+                        shouldAdvanceBackoff = false
+                    } catch {
+                        if Task.isCancelled { return }
+                        self.markDisconnected(host: currentHost, reason: error.localizedDescription)
+                        retryDelay = .seconds(backoffSecs)
                     }
-                    // Stream ended cleanly; reconnect shortly
-                    seedTask?.cancel()
-                    self.markDisconnected(host: currentHost, reason: "Connection closed")
-                } catch FleetClientError.unauthorized {
-                    seedTask?.cancel()
-                    self.states[hostID]?.status = .unauthorized
-                    backoffSecs = 10
-                } catch {
-                    seedTask?.cancel()
-                    if Task.isCancelled { return }
-                    self.markDisconnected(host: currentHost, reason: error.localizedDescription)
                 }
 
-                try? await Task.sleep(for: .seconds(backoffSecs))
-                backoffSecs = min(backoffSecs * 2, 15)
+                try? await Task.sleep(for: retryDelay)
+                if shouldAdvanceBackoff {
+                    backoffSecs = min(backoffSecs * 2, 15)
+                }
             }
         }
     }
