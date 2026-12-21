@@ -28,8 +28,8 @@ targets:
       path: Apps/FleetStatsMac/Info.plist
       properties:
         CFBundleDisplayName: FleetStats
-        CFBundleShortVersionString: "0.1.22"
-        CFBundleVersion: "22"
+        CFBundleShortVersionString: "0.1.23"
+        CFBundleVersion: "23"
         LSMinimumSystemVersion: "14.0"
         LSUIElement: true
         NSAppTransportSecurity:
