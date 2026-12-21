@@ -12,6 +12,7 @@ public final class HostRuntimeState {
     public var alertConfig: AlertConfig?
     public var agentVersion: String?
     public var lastSeenAt: Date?
+    @ObservationIgnored private var streamedLivePoints: [HistoryPoint] = []
 
     public init() {}
 
@@ -29,20 +30,43 @@ public final class HostRuntimeState {
         return historyByWindow[window] ?? livePoints
     }
 
-    /// Merges server-fetched live history with any already-streamed points, preserving live
-    /// samples on timestamp collisions, sorting ascending, and enforcing the live point cap.
+    func appendLivePoint(_ point: HistoryPoint, maxCount: Int = 240) {
+        if streamedLivePoints.last?.timestamp != point.timestamp {
+            streamedLivePoints.append(point)
+            if streamedLivePoints.count > maxCount {
+                streamedLivePoints.removeFirst(streamedLivePoints.count - maxCount)
+            }
+        }
+        if livePoints.last?.timestamp != point.timestamp {
+            livePoints.append(point)
+            if livePoints.count > maxCount {
+                livePoints.removeFirst(livePoints.count - maxCount)
+            }
+        }
+    }
+
+    /// Replaces any prior server backfill with `fetched` while preserving newer live-streamed
+    /// samples so repeated downsampled history refreshes do not interleave shifted buckets.
     func mergeLiveHistory(_ fetched: [HistoryPoint], maxCount: Int = 240) {
         guard !fetched.isEmpty else { return }
-        var byTimestamp: [Int64: HistoryPoint] = Dictionary(
-            minimumCapacity: fetched.count + livePoints.count
-        )
-        for pt in fetched {
-            byTimestamp[pt.timestamp] = pt
+        var merged: [HistoryPoint] = []
+        merged.reserveCapacity(fetched.count + 4)
+        for pt in fetched.sorted(by: { $0.timestamp < $1.timestamp }) {
+            if merged.last?.timestamp == pt.timestamp {
+                merged[merged.count - 1] = pt
+            } else {
+                merged.append(pt)
+            }
         }
-        for pt in livePoints {
-            byTimestamp[pt.timestamp] = pt
+        if let lastFetchedTs = merged.last?.timestamp {
+            for pt in streamedLivePoints where pt.timestamp >= lastFetchedTs {
+                if pt.timestamp == merged.last?.timestamp {
+                    merged[merged.count - 1] = pt
+                } else {
+                    merged.append(pt)
+                }
+            }
         }
-        var merged = byTimestamp.values.sorted { $0.timestamp < $1.timestamp }
         if merged.count > maxCount {
             merged.removeFirst(merged.count - maxCount)
         }
@@ -459,12 +483,7 @@ public final class FleetStore {
         switch msg {
         case .snapshot(let snap):
             state.snapshot = snap
-            if state.livePoints.last?.timestamp != snap.timestamp {
-                state.livePoints.append(HistoryPoint(from: snap))
-                if state.livePoints.count > 240 {
-                    state.livePoints.removeFirst(state.livePoints.count - 240)
-                }
-            }
+            state.appendLivePoint(HistoryPoint(from: snap))
         case .event(let ev):
             var seen = seenEventIDs[host.id] ?? []
             if seen.insert(ev.id).inserted {

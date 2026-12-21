@@ -161,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.maxSize = NSSize(width: 1100, height: 820)
         win.setContentSize(initialSize)
         win.center()
+        win.setFrameAutosaveName("FleetStatsSettings")
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.makeKeyAndOrderFront(nil)
