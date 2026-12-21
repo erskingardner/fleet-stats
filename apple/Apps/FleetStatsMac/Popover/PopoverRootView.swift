@@ -8,7 +8,6 @@ struct PopoverRootView: View {
     let onQuit: () -> Void
 
     private var selectedHost: FleetHostConfig? { store.selectedHost }
-    private var selectedState: HostRuntimeState? { store.selectedState }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,11 +32,18 @@ struct PopoverRootView: View {
             } else {
                 tabSelectorBar
                 Divider()
-                contentBody
+                PopoverContentBody(
+                    store: store,
+                    onOpenSettings: onOpenSettings
+                )
             }
 
             Divider()
-            footerBar
+            PopoverFooterBar(
+                store: store,
+                onOpenSettings: onOpenSettings,
+                onQuit: onQuit
+            )
         }
         .frame(width: 430, height: 540)
         .background(keyboardShortcuts)
@@ -61,7 +67,14 @@ struct PopoverRootView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(store.hosts) { host in
-                        hostPill(host)
+                        HostPillButton(
+                            host: host,
+                            state: store.states[host.id],
+                            isSelected: selectedHost?.id == host.id && !store.showingEvents
+                        ) {
+                            store.showingEvents = false
+                            store.selectedHostID = host.id
+                        }
                     }
                 }
                 .padding(.vertical, 2)
@@ -69,32 +82,7 @@ struct PopoverRootView: View {
 
             Spacer(minLength: 4)
 
-            Button {
-                store.showingEvents.toggle()
-                if store.showingEvents {
-                    Task {
-                        for host in store.hosts {
-                            await store.refreshEvents(for: host.id)
-                        }
-                    }
-                }
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: store.showingEvents ? "bell.fill" : "bell")
-                        .font(.system(size: 13))
-                        .foregroundStyle(store.showingEvents ? Color.accentColor : Color.secondary)
-                        .frame(width: 24, height: 24)
-                    if store.totalActiveAlertCount > 0 {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                            .offset(x: -2, y: 2)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Alerts & OOM Events")
+            AlertsBellButton(store: store)
 
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
@@ -108,49 +96,6 @@ struct PopoverRootView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-    }
-
-    private func hostPill(_ host: FleetHostConfig) -> some View {
-        let isSelected = selectedHost?.id == host.id && !store.showingEvents
-        let state = store.states[host.id]
-        let dotColor = statusColor(for: state)
-        let osIcon: String = {
-            if host.isLocal { return "laptopcomputer" }
-            switch state?.snapshot?.host.os {
-            case .linux: return "server.rack"
-            case .macos: return "macmini"
-            case nil: return "desktopcomputer"
-            }
-        }()
-
-        return Button {
-            store.showingEvents = false
-            store.selectedHostID = host.id
-        } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6.5, height: 6.5)
-                Image(systemName: osIcon)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                Text(host.name)
-                    .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(.plain)
     }
 
     private var tabSelectorBar: some View {
@@ -182,8 +127,149 @@ struct PopoverRootView: View {
         .padding(.vertical, 6)
     }
 
-    @ViewBuilder
-    private var contentBody: some View {
+    private func updateBanner(_ release: AppReleaseInfo) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.blue)
+            Text("FleetStats \(release.tagName) available")
+                .font(.system(size: 11.5, weight: .medium))
+            Spacer()
+            Button("Update") {
+                Task { await updater.installAvailableUpdate() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            Button {
+                updater.dismissBanner(for: release.tagName)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.blue.opacity(0.10))
+    }
+
+    private var keyboardShortcuts: some View {
+        Group {
+            Button("") { store.selectedTab = .cpu }.keyboardShortcut("1", modifiers: .command)
+            Button("") { store.selectedTab = .ram }.keyboardShortcut("2", modifiers: .command)
+            Button("") { store.selectedTab = .ssd }.keyboardShortcut("3", modifiers: .command)
+            Button("") { store.selectedTab = .network }.keyboardShortcut("4", modifiers: .command)
+            Button("") { store.selectNextHost(delta: -1) }.keyboardShortcut("[", modifiers: .command)
+            Button("") { store.selectNextHost(delta: 1) }.keyboardShortcut("]", modifiers: .command)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+    }
+}
+
+/// Isolated host pill view observing only `status`, `highestAlertSeverity`, and `hostOs`
+/// (never `snapshot`), so background hosts streaming every 2s do not invalidate the popover.
+private struct HostPillButton: View {
+    let host: FleetHostConfig
+    let state: HostRuntimeState?
+    let isSelected: Bool
+    let action: () -> Void
+
+    private var dotColor: Color {
+        guard let state else { return .gray }
+        switch state.status {
+        case .connecting: return .gray
+        case .offline, .unauthorized: return .red
+        case .online:
+            switch state.highestAlertSeverity {
+            case .critical: return .red
+            case .warning: return .orange
+            default: return .green
+            }
+        }
+    }
+
+    private var osIcon: String {
+        if host.isLocal { return "laptopcomputer" }
+        switch state?.hostOs {
+        case .linux: return "server.rack"
+        case .macos: return "macmini"
+        case nil: return "desktopcomputer"
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6.5, height: 6.5)
+                Image(systemName: osIcon)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                Text(host.name)
+                    .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct AlertsBellButton: View {
+    let store: FleetStore
+
+    var body: some View {
+        Button {
+            store.showingEvents.toggle()
+            if store.showingEvents {
+                Task {
+                    for host in store.hosts {
+                        await store.refreshEvents(for: host.id)
+                    }
+                }
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: store.showingEvents ? "bell.fill" : "bell")
+                    .font(.system(size: 13))
+                    .foregroundStyle(store.showingEvents ? Color.accentColor : Color.secondary)
+                    .frame(width: 24, height: 24)
+                if store.totalActiveAlertCount > 0 {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                        .offset(x: -2, y: 2)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Alerts & OOM Events")
+    }
+}
+
+private struct PopoverContentBody: View {
+    @Bindable var store: FleetStore
+    let onOpenSettings: () -> Void
+
+    private var selectedHost: FleetHostConfig? { store.selectedHost }
+    private var selectedState: HostRuntimeState? { store.selectedState }
+
+    var body: some View {
         if let state = selectedState, let snap = state.snapshot {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -281,34 +367,6 @@ struct PopoverRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func updateBanner(_ release: AppReleaseInfo) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(.blue)
-            Text("FleetStats \(release.tagName) available")
-                .font(.system(size: 11.5, weight: .medium))
-            Spacer()
-            Button("Update") {
-                Task { await updater.installAvailableUpdate() }
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-            Button {
-                updater.dismissBanner(for: release.tagName)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Dismiss")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.blue.opacity(0.10))
-    }
-
     private func alertBanner(
         severity: AlertSeverity,
         title: String,
@@ -350,10 +408,16 @@ struct PopoverRootView: View {
                 .strokeBorder(color.opacity(0.28), lineWidth: 1)
         )
     }
+}
 
-    private var footerBar: some View {
+private struct PopoverFooterBar: View {
+    let store: FleetStore
+    let onOpenSettings: () -> Void
+    let onQuit: () -> Void
+
+    var body: some View {
         HStack(spacing: 8) {
-            if let info = selectedState?.snapshot?.host {
+            if let info = store.selectedState?.snapshot?.host {
                 Text(info.osVersion)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
@@ -364,7 +428,7 @@ struct PopoverRootView: View {
                     .font(.system(size: 10.5))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-            } else if let host = selectedHost {
+            } else if let host = store.selectedHost {
                 Text("\(host.address):\(host.port)")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -391,32 +455,5 @@ struct PopoverRootView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-    }
-
-    private var keyboardShortcuts: some View {
-        Group {
-            Button("") { store.selectedTab = .cpu }.keyboardShortcut("1", modifiers: .command)
-            Button("") { store.selectedTab = .ram }.keyboardShortcut("2", modifiers: .command)
-            Button("") { store.selectedTab = .ssd }.keyboardShortcut("3", modifiers: .command)
-            Button("") { store.selectedTab = .network }.keyboardShortcut("4", modifiers: .command)
-            Button("") { store.selectNextHost(delta: -1) }.keyboardShortcut("[", modifiers: .command)
-            Button("") { store.selectNextHost(delta: 1) }.keyboardShortcut("]", modifiers: .command)
-        }
-        .opacity(0)
-        .frame(width: 0, height: 0)
-    }
-
-    private func statusColor(for state: HostRuntimeState?) -> Color {
-        guard let state else { return .gray }
-        switch state.status {
-        case .connecting: return .gray
-        case .offline, .unauthorized: return .red
-        case .online:
-            switch state.highestAlertSeverity {
-            case .critical: return .red
-            case .warning: return .orange
-            default: return .green
-            }
-        }
     }
 }

@@ -5,7 +5,18 @@ import Observation
 @MainActor
 public final class HostRuntimeState {
     public var status: HostConnectionStatus = .connecting
-    public var snapshot: HostSnapshot?
+    public var snapshot: HostSnapshot? {
+        didSet {
+            let nextOs = snapshot?.host.os
+            if hostOs != nextOs { hostOs = nextOs }
+            let nextAlerts = snapshot?.activeAlerts ?? []
+            if activeAlerts != nextAlerts { activeAlerts = nextAlerts }
+        }
+    }
+    /// Granular summary properties updated only when values change so host-list pills
+    /// and fleet alert badges do not re-render on every 2s telemetry snapshot.
+    public var hostOs: OsKind?
+    public var activeAlerts: [ActiveAlert] = []
     public var livePoints: [HistoryPoint] = []
     public var historyByWindow: [HistoryWindow: [HistoryPoint]] = [:]
     public var events: [FleetEvent] = []
@@ -20,7 +31,7 @@ public final class HostRuntimeState {
         if case .offline = status {
             return .critical
         }
-        return snapshot?.activeAlerts.map(\.severity).max()
+        return activeAlerts.map(\.severity).max()
     }
 
     public func points(for window: HistoryWindow) -> [HistoryPoint] {
@@ -156,7 +167,7 @@ public final class FleetStore {
     }
 
     public func visibleActiveAlerts(for hostID: UUID) -> [ActiveAlert] {
-        guard let alerts = states[hostID]?.snapshot?.activeAlerts else { return [] }
+        guard let alerts = states[hostID]?.activeAlerts else { return [] }
         return alerts.filter { !dismissedActiveAlertKeys.contains(activeAlertKey(hostID: hostID, alert: $0)) }
     }
 
@@ -207,7 +218,7 @@ public final class FleetStore {
         for host in targetHosts {
             let maxEventTs = states[host.id]?.events.map(\.timestamp).max() ?? 0
             clearedBeforeMs[host.id] = max(nowMs, maxEventTs)
-            if let alerts = states[host.id]?.snapshot?.activeAlerts {
+            if let alerts = states[host.id]?.activeAlerts {
                 for alert in alerts {
                     dismissedActiveAlertKeys.insert(activeAlertKey(hostID: host.id, alert: alert))
                 }
