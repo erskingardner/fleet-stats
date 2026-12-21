@@ -18,7 +18,7 @@ struct FleetStatsApp: App {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store = FleetStore()
     let supervisor = LocalAgentSupervisor()
     let notifications = NotificationManager()
@@ -86,7 +86,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.states[local.id] = HostRuntimeState()
             store.selectedHostID = local.id
         }
-        _ = store.ensureLocalHost(name: store.localHost?.name ?? hostName, port: started.port, token: started.token)
+        _ = store.ensureLocalHost(
+            name: store.localHost?.name ?? hostName,
+            port: started.port,
+            token: started.token,
+            startStream: false
+        )
         store.startAllStreams()
 
         statusBar = StatusBarController(
@@ -157,7 +162,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.setContentSize(initialSize)
         win.center()
         win.isReleasedWhenClosed = false
+        win.delegate = self
         win.makeKeyAndOrderFront(nil)
         settingsWindow = win
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === settingsWindow else { return }
+        // Release SettingsView's NSHostingView on close so it stops observing every host snapshot.
+        win.contentView = nil
+        win.delegate = nil
+        settingsWindow = nil
     }
 }

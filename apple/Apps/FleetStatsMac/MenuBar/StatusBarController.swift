@@ -59,20 +59,74 @@ private enum MenuBarStripRenderer {
     static let barHeight: CGFloat = 22
     private static let fallbackWidth: CGFloat = 22
 
-    private static var labelFont: NSFont { NSFont.systemFont(ofSize: 7.5, weight: .regular) }
-    private static var valueFont: NSFont { NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular) }
-    private static var netValueFont: NSFont { NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular) }
-    private static var netUnitFont: NSFont { NSFont.systemFont(ofSize: 9, weight: .regular) }
-    private static var fallbackFont: NSFont { NSFont.systemFont(ofSize: 11, weight: .semibold) }
+    private struct Palette {
+        let labelAttrs: [NSAttributedString.Key: Any]
+        let valueAttrs: [NSAttributedString.Key: Any]
+        let alertValueAttrs: [NSAttributedString.Key: Any]
+        let netValueAttrs: [NSAttributedString.Key: Any]
+        let netUnitAttrs: [NSAttributedString.Key: Any]
+        let fallbackAttrs: [NSAttributedString.Key: Any]
+    }
+
+    private struct Resources: @unchecked Sendable {
+        let dark: Palette
+        let light: Palette
+        let uploadDotColor: CGColor
+        let downloadDotColor: CGColor
+
+        init() {
+            let labelFont = NSFont.systemFont(ofSize: 7.5, weight: .regular)
+            let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            let netValueFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+            let netUnitFont = NSFont.systemFont(ofSize: 9, weight: .regular)
+            let fallbackFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            let mutableStyle = NSMutableParagraphStyle()
+            mutableStyle.alignment = .right
+            let rightAlignParagraphStyle = mutableStyle.copy() as! NSParagraphStyle
+
+            func makePalette(isDark: Bool) -> Palette {
+                let primaryColor = isDark
+                    ? NSColor.white.withAlphaComponent(0.95)
+                    : NSColor.black.withAlphaComponent(0.88)
+                let labelColor = isDark
+                    ? NSColor.white.withAlphaComponent(0.78)
+                    : NSColor.black.withAlphaComponent(0.68)
+                let alertColor = isDark
+                    ? NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1.0)
+                    : NSColor(srgbRed: 0.85, green: 0.15, blue: 0.12, alpha: 1.0)
+
+                return Palette(
+                    labelAttrs: [.font: labelFont, .foregroundColor: labelColor],
+                    valueAttrs: [.font: valueFont, .foregroundColor: primaryColor],
+                    alertValueAttrs: [.font: valueFont, .foregroundColor: alertColor],
+                    netValueAttrs: [
+                        .font: netValueFont,
+                        .foregroundColor: primaryColor,
+                        .paragraphStyle: rightAlignParagraphStyle
+                    ],
+                    netUnitAttrs: [.font: netUnitFont, .foregroundColor: primaryColor],
+                    fallbackAttrs: [.font: fallbackFont, .foregroundColor: primaryColor]
+                )
+            }
+
+            self.dark = makePalette(isDark: true)
+            self.light = makePalette(isDark: false)
+            self.uploadDotColor = NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1.0).cgColor
+            self.downloadDotColor = NSColor(srgbRed: 0.12, green: 0.58, blue: 1.0, alpha: 1.0).cgColor
+        }
+    }
+
+    private static let resources = Resources()
 
     static func contentWidth(for config: MenuBarStripConfig) -> CGFloat {
-        var widths: [CGFloat] = []
-        if config.showCPU { widths.append(MenuBarStripView.percentColumnWidth) }
-        if config.showRAM { widths.append(MenuBarStripView.percentColumnWidth) }
-        if config.showSSD { widths.append(MenuBarStripView.percentColumnWidth) }
-        if config.showNetwork { widths.append(MenuBarStripView.networkColumnWidth) }
-        guard !widths.isEmpty else { return fallbackWidth }
-        return widths.reduce(0, +) + CGFloat(widths.count - 1) * MenuBarStripView.columnSpacing
+        var total: CGFloat = 0
+        var count = 0
+        if config.showCPU { total += MenuBarStripView.percentColumnWidth; count += 1 }
+        if config.showRAM { total += MenuBarStripView.percentColumnWidth; count += 1 }
+        if config.showSSD { total += MenuBarStripView.percentColumnWidth; count += 1 }
+        if config.showNetwork { total += MenuBarStripView.networkColumnWidth; count += 1 }
+        guard count > 0 else { return fallbackWidth }
+        return total + CGFloat(count - 1) * MenuBarStripView.columnSpacing
     }
 
     static func makeImage(for state: MenuBarStripRenderState) -> NSImage {
@@ -88,32 +142,18 @@ private enum MenuBarStripRenderer {
 
     private static func draw(state: MenuBarStripRenderState, in rect: NSRect) {
         let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let primaryColor = isDark
-            ? NSColor.white.withAlphaComponent(0.95)
-            : NSColor.black.withAlphaComponent(0.88)
-        let labelColor = isDark
-            ? NSColor.white.withAlphaComponent(0.78)
-            : NSColor.black.withAlphaComponent(0.68)
-        let alertColor = isDark
-            ? NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1.0)
-            : NSColor(srgbRed: 0.85, green: 0.15, blue: 0.12, alpha: 1.0)
-        let uploadDotColor = NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1.0)
-        let downloadDotColor = NSColor(srgbRed: 0.12, green: 0.58, blue: 1.0, alpha: 1.0)
+        let palette = isDark ? resources.dark : resources.light
 
         let config = state.config
         let hasAny = config.showCPU || config.showRAM || config.showSSD || config.showNetwork
         guard hasAny else {
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: fallbackFont,
-                .foregroundColor: primaryColor
-            ]
             let badge = "FS" as NSString
-            let sz = badge.size(withAttributes: attrs)
+            let sz = badge.size(withAttributes: palette.fallbackAttrs)
             let origin = NSPoint(
                 x: (rect.width - sz.width) / 2,
                 y: (rect.height - sz.height) / 2
             )
-            badge.draw(at: origin, withAttributes: attrs)
+            badge.draw(at: origin, withAttributes: palette.fallbackAttrs)
             return
         }
 
@@ -124,8 +164,8 @@ private enum MenuBarStripRenderer {
                 label: "CPU",
                 value: state.cpuValue,
                 x: cursorX,
-                labelColor: labelColor,
-                valueColor: state.cpuAlert ? alertColor : primaryColor
+                labelAttrs: palette.labelAttrs,
+                valueAttrs: state.cpuAlert ? palette.alertValueAttrs : palette.valueAttrs
             )
             cursorX += MenuBarStripView.percentColumnWidth + MenuBarStripView.columnSpacing
         }
@@ -135,8 +175,8 @@ private enum MenuBarStripRenderer {
                 label: "RAM",
                 value: state.ramValue,
                 x: cursorX,
-                labelColor: labelColor,
-                valueColor: state.ramAlert ? alertColor : primaryColor
+                labelAttrs: palette.labelAttrs,
+                valueAttrs: state.ramAlert ? palette.alertValueAttrs : palette.valueAttrs
             )
             cursorX += MenuBarStripView.percentColumnWidth + MenuBarStripView.columnSpacing
         }
@@ -146,8 +186,8 @@ private enum MenuBarStripRenderer {
                 label: "SSD",
                 value: state.ssdValue,
                 x: cursorX,
-                labelColor: labelColor,
-                valueColor: state.ssdAlert ? alertColor : primaryColor
+                labelAttrs: palette.labelAttrs,
+                valueAttrs: state.ssdAlert ? palette.alertValueAttrs : palette.valueAttrs
             )
             cursorX += MenuBarStripView.percentColumnWidth + MenuBarStripView.columnSpacing
         }
@@ -158,9 +198,7 @@ private enum MenuBarStripRenderer {
                 upValue: state.netUpValue,
                 downValue: state.netDownValue,
                 unit: state.netUnit,
-                uploadDotColor: uploadDotColor,
-                downloadDotColor: downloadDotColor,
-                textColor: primaryColor
+                palette: palette
             )
         }
     }
@@ -169,17 +207,9 @@ private enum MenuBarStripRenderer {
         label: String,
         value: String,
         x: CGFloat,
-        labelColor: NSColor,
-        valueColor: NSColor
+        labelAttrs: [NSAttributedString.Key: Any],
+        valueAttrs: [NSAttributedString.Key: Any]
     ) {
-        let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: labelFont,
-            .foregroundColor: labelColor
-        ]
-        let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: valueFont,
-            .foregroundColor: valueColor
-        ]
         (label as NSString).draw(at: NSPoint(x: x, y: 1.0), withAttributes: labelAttrs)
         (value as NSString).draw(at: NSPoint(x: x, y: 8.5), withAttributes: valueAttrs)
     }
@@ -189,27 +219,25 @@ private enum MenuBarStripRenderer {
         upValue: String,
         downValue: String,
         unit: String,
-        uploadDotColor: NSColor,
-        downloadDotColor: NSColor,
-        textColor: NSColor
+        palette: Palette
     ) {
         drawNetworkRow(
             x: x,
             textY: 0.25,
             dotY: 3.25,
-            dotColor: uploadDotColor,
+            dotColor: resources.uploadDotColor,
             value: upValue,
             unit: unit,
-            textColor: textColor
+            palette: palette
         )
         drawNetworkRow(
             x: x,
             textY: 10.75,
             dotY: 13.75,
-            dotColor: downloadDotColor,
+            dotColor: resources.downloadDotColor,
             value: downValue,
             unit: unit,
-            textColor: textColor
+            palette: palette
         )
     }
 
@@ -217,31 +245,22 @@ private enum MenuBarStripRenderer {
         x: CGFloat,
         textY: CGFloat,
         dotY: CGFloat,
-        dotColor: NSColor,
+        dotColor: CGColor,
         value: String,
         unit: String,
-        textColor: NSColor
+        palette: Palette
     ) {
         let dotRect = NSRect(x: x, y: dotY, width: 5, height: 5)
-        dotColor.setFill()
-        NSBezierPath(ovalIn: dotRect).fill()
+        if let cg = NSGraphicsContext.current?.cgContext {
+            cg.setFillColor(dotColor)
+            cg.fillEllipse(in: dotRect)
+        }
 
-        let rightAlign = NSMutableParagraphStyle()
-        rightAlign.alignment = .right
-        let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: netValueFont,
-            .foregroundColor: textColor,
-            .paragraphStyle: rightAlign
-        ]
         let valueRect = NSRect(x: x + 8, y: textY, width: 25, height: 11)
-        (value as NSString).draw(in: valueRect, withAttributes: valueAttrs)
+        (value as NSString).draw(in: valueRect, withAttributes: palette.netValueAttrs)
 
-        let unitAttrs: [NSAttributedString.Key: Any] = [
-            .font: netUnitFont,
-            .foregroundColor: textColor
-        ]
         let unitRect = NSRect(x: x + 35, y: textY, width: 24, height: 11)
-        (unit as NSString).draw(in: unitRect, withAttributes: unitAttrs)
+        (unit as NSString).draw(in: unitRect, withAttributes: palette.netUnitAttrs)
     }
 }
 
@@ -395,12 +414,17 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
 
+    private static let popoverSize = NSSize(width: 430, height: 540)
+
     private func setupPopover() {
-        popover.contentSize = NSSize(width: 430, height: 540)
+        popover.contentSize = Self.popoverSize
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentViewController = NSHostingController(
+    }
+
+    private func makePopoverContentController() -> NSViewController {
+        NSHostingController(
             rootView: PopoverRootView(
                 store: store,
                 updater: updater,
@@ -423,13 +447,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.target = self
         button.action = #selector(handleButtonClick(_:))
         button.sendAction(on: [.leftMouseDown, .rightMouseDown])
-        statusItem.length = NSStatusItem.variableLength
 
         rebuildStripView()
     }
 
     func rebuildStripView() {
         stripConfig = MenuBarStripConfig.load()
+        statusItem.length = MenuBarStripRenderer.contentWidth(for: stripConfig)
+            + MenuBarStripView.horizontalPadding * 2
         renderStrip(snapshot: store.localSnapshot, force: true)
     }
 
@@ -537,6 +562,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         guard let button = statusItem.button else { return }
         NSApp.activate(ignoringOtherApps: true)
         if !popover.isShown {
+            if popover.contentViewController == nil {
+                popover.contentSize = Self.popoverSize
+                popover.contentViewController = makePopoverContentController()
+            }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             startEventMonitor()
         }
@@ -592,5 +621,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         stopEventMonitor()
+        // Tear down the SwiftUI hosting controller while closed so PopoverRootView,
+        // Swift Charts, and AttributeGraph stop consuming CPU and RAM every 2s.
+        if !popover.isShown {
+            popover.contentViewController = nil
+        }
     }
 }

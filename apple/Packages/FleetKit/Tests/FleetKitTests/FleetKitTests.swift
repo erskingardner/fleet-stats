@@ -129,3 +129,70 @@ import Testing
     #expect(SemanticVersion("v0.1.7")! == SemanticVersion("0.1.7")!)
     #expect(SemanticVersion("v0.1.7-beta.1")! == SemanticVersion("0.1.7")!)
 }
+
+@Test func fleetClientSessionsDisableDiskCacheAndCookies() {
+    let cfg = FleetClient.makeSessionConfiguration(requestTimeout: 10, resourceTimeout: 20)
+    #expect(cfg.urlCache == nil)
+    #expect(cfg.httpCookieStorage == nil)
+    #expect(cfg.httpShouldSetCookies == false)
+    #expect(cfg.requestCachePolicy == .reloadIgnoringLocalCacheData)
+    #expect(cfg.timeoutIntervalForRequest == 10)
+    #expect(cfg.timeoutIntervalForResource == 20)
+}
+
+@Test @MainActor func storeDeduplicatesLivePointTimestampsAndCapsHistory() throws {
+    let store = FleetStore()
+    let host = FleetHostConfig(name: "test-mac", address: "127.0.0.1", port: 9470, isLocal: true)
+    store.hosts = [host]
+    store.states = [host.id: HostRuntimeState()]
+
+    func makeSnap(ts: Int64) throws -> HostSnapshot {
+        let json = """
+        {
+          "timestamp": \(ts),
+          "host": {
+            "hostname": "test-mac", "os": "macos", "os_version": "macOS 15",
+            "arch": "aarch64", "uptime_secs": 100, "boot_id": "b1", "cpu_model": "M4"
+          },
+          "cpu": {
+            "total_pct": 10.0, "user_pct": 8.0, "system_pct": 2.0, "iowait_pct": 0.0,
+            "idle_pct": 90.0, "load_avg": [1.0, 1.0, 1.0], "cores": [], "top_processes": []
+          },
+          "memory": {
+            "total_bytes": 1000, "used_bytes": 500, "used_pct": 50.0,
+            "app_bytes": 500, "wired_bytes": 0, "compressed_bytes": 0,
+            "cached_bytes": 0, "free_bytes": 500, "swap_used_bytes": 0,
+            "swap_total_bytes": 0, "pressure_level": "normal", "pressure_pct": 20.0,
+            "psi_some_avg10": null, "psi_full_avg10": null, "top_processes": []
+          },
+          "disks": {
+            "primary_used_pct": 50.0, "total_read_bps": 0, "total_write_bps": 0,
+            "volumes": [], "top_processes": []
+          },
+          "network": {
+            "upload_bps": 0, "download_bps": 0, "interfaces": [], "top_processes": []
+          },
+          "active_alerts": []
+        }
+        """
+        return try FleetJSON.makeDecoder().decode(HostSnapshot.self, from: Data(json.utf8))
+    }
+
+    let first = try makeSnap(ts: 1_700_000_000_000)
+    store.handleStreamMessage(.snapshot(first), for: host)
+    store.handleStreamMessage(.snapshot(first), for: host)
+
+    let state = try #require(store.states[host.id])
+    #expect(state.status == .online)
+    #expect(state.livePoints.count == 1)
+
+    for i in 1...250 {
+        let snap = try makeSnap(ts: 1_700_000_000_000 + Int64(i * 2000))
+        store.handleStreamMessage(.snapshot(snap), for: host)
+    }
+    #expect(state.livePoints.count == 240)
+    let expectedFirst: Int64 = 1_700_000_000_000 + 11 * 2000
+    let expectedLast: Int64 = 1_700_000_000_000 + 250 * 2000
+    #expect(state.livePoints.first?.timestamp == expectedFirst)
+    #expect(state.livePoints.last?.timestamp == expectedLast)
+}

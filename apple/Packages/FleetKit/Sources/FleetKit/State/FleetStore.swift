@@ -154,7 +154,12 @@ public final class FleetStore {
         persistClearedWatermarks()
     }
 
-    public func ensureLocalHost(name: String, port: Int = 9470, token: String = "") -> FleetHostConfig {
+    public func ensureLocalHost(
+        name: String,
+        port: Int = 9470,
+        token: String = "",
+        startStream: Bool = true
+    ) -> FleetHostConfig {
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if let idx = hosts.firstIndex(where: \.isLocal) {
             hosts[idx].port = port
@@ -171,7 +176,9 @@ public final class FleetStore {
                 selectedHostID = existing.id
             }
             persistHosts()
-            startStreaming(host: existing)
+            if startStream {
+                startStreaming(host: existing)
+            }
             return existing
         }
 
@@ -191,7 +198,9 @@ public final class FleetStore {
         }
         selectedHostID = local.id
         persistHosts()
-        startStreaming(host: local)
+        if startStream {
+            startStreaming(host: local)
+        }
         return local
     }
 
@@ -338,6 +347,9 @@ public final class FleetStore {
     private func startStreaming(host: FleetHostConfig) {
         stopStreaming(hostID: host.id)
         let hostID = host.id
+        // Load token once per stream lifecycle instead of hitting Keychain IPC on every reconnect retry.
+        // Any token change in ensureLocalHost/updateHost restarts the stream.
+        let token = KeychainStore.loadToken(for: hostID) ?? ""
         streamTasks[hostID] = Task { [weak self] in
             var backoffSecs: UInt64 = 1
             while !Task.isCancelled {
@@ -345,27 +357,33 @@ public final class FleetStore {
                 guard let currentHost = self.hosts.first(where: { $0.id == hostID && $0.enabled }) else {
                     return
                 }
-                let token = KeychainStore.loadToken(for: hostID) ?? ""
-
-                // Seed agent version, recent history & events once connected
-                Task { [weak self] in
-                    await self?.refreshHealth(for: hostID)
-                    await self?.refreshHistory(for: hostID, window: .live)
-                    await self?.refreshEvents(for: hostID)
-                }
+                var seedTask: Task<Void, Never>?
+                defer { seedTask?.cancel() }
 
                 do {
                     for try await msg in self.client.stream(host: currentHost, token: token) {
                         if Task.isCancelled { return }
                         backoffSecs = 1
+                        // Seed agent version, recent history & events only after the stream connects,
+                        // avoiding 3 doomed HTTP requests per reconnect tick on offline hosts.
+                        if seedTask == nil {
+                            seedTask = Task { [weak self] in
+                                await self?.refreshHealth(for: hostID)
+                                await self?.refreshHistory(for: hostID, window: .live)
+                                await self?.refreshEvents(for: hostID)
+                            }
+                        }
                         self.handleStreamMessage(msg, for: currentHost)
                     }
                     // Stream ended cleanly; reconnect shortly
+                    seedTask?.cancel()
                     self.markDisconnected(host: currentHost, reason: "Connection closed")
                 } catch FleetClientError.unauthorized {
+                    seedTask?.cancel()
                     self.states[hostID]?.status = .unauthorized
                     backoffSecs = 10
                 } catch {
+                    seedTask?.cancel()
                     if Task.isCancelled { return }
                     self.markDisconnected(host: currentHost, reason: error.localizedDescription)
                 }
@@ -381,23 +399,27 @@ public final class FleetStore {
         streamTasks.removeValue(forKey: hostID)
     }
 
-    private func handleStreamMessage(_ msg: StreamMessage, for host: FleetHostConfig) {
+    func handleStreamMessage(_ msg: StreamMessage, for host: FleetHostConfig) {
         let state = states[host.id] ?? {
             let s = HostRuntimeState()
             states[host.id] = s
             return s
         }()
 
-        state.status = .online
+        if state.status != .online {
+            state.status = .online
+        }
         state.lastSeenAt = Date()
         offlineNotified.remove(host.id)
 
         switch msg {
         case .snapshot(let snap):
             state.snapshot = snap
-            state.livePoints.append(HistoryPoint(from: snap))
-            if state.livePoints.count > 240 {
-                state.livePoints.removeFirst(state.livePoints.count - 240)
+            if state.livePoints.last?.timestamp != snap.timestamp {
+                state.livePoints.append(HistoryPoint(from: snap))
+                if state.livePoints.count > 240 {
+                    state.livePoints.removeFirst(state.livePoints.count - 240)
+                }
             }
         case .event(let ev):
             var seen = seenEventIDs[host.id] ?? []
