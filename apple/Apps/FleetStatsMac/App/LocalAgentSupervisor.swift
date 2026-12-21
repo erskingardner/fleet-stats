@@ -6,6 +6,8 @@ import Foundation
 final class LocalAgentSupervisor {
     private var process: Process?
     private var shouldRun = false
+    private var launchGeneration: UInt64 = 0
+    private var pendingRestartTask: Task<Void, Never>?
     private(set) var activePort: Int = 9470
     private let preferredPort = 9470
 
@@ -81,16 +83,22 @@ final class LocalAgentSupervisor {
 
     func stop() {
         shouldRun = false
-        if let proc = process, proc.isRunning {
-            let pid = proc.processIdentifier
-            proc.terminate()
-            // Bounded non-blocking wait (max 250ms) so the main thread never deadlocks on quit
-            let deadline = Date().addingTimeInterval(0.25)
-            while proc.isRunning && Date() < deadline {
-                usleep(10_000)
-            }
+        launchGeneration &+= 1
+        pendingRestartTask?.cancel()
+        pendingRestartTask = nil
+        if let proc = process {
+            proc.terminationHandler = nil
             if proc.isRunning {
-                Darwin.kill(pid, SIGKILL)
+                let pid = proc.processIdentifier
+                proc.terminate()
+                // Bounded non-blocking wait (max 250ms) so the main thread never deadlocks on quit
+                let deadline = Date().addingTimeInterval(0.25)
+                while proc.isRunning && Date() < deadline {
+                    usleep(10_000)
+                }
+                if proc.isRunning {
+                    Darwin.kill(pid, SIGKILL)
+                }
             }
         }
         process = nil
@@ -184,12 +192,25 @@ final class LocalAgentSupervisor {
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 
+        pendingRestartTask?.cancel()
+        pendingRestartTask = nil
+        launchGeneration &+= 1
+        let generation = launchGeneration
+
         proc.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.shouldRun, let hostID = self.lastHostID else { return }
+                guard let self,
+                      self.shouldRun,
+                      self.launchGeneration == generation,
+                      let hostID = self.lastHostID else { return }
                 self.process = nil
-                try? await Task.sleep(for: .seconds(2))
-                if self.shouldRun {
+                self.pendingRestartTask?.cancel()
+                self.pendingRestartTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard let self,
+                          !Task.isCancelled,
+                          self.shouldRun,
+                          self.launchGeneration == generation else { return }
                     let tok = self.effectiveToken(for: hostID)
                     let nextPort = self.pickAvailablePort(startingAt: self.preferredPort)
                     if nextPort != self.activePort {
