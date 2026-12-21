@@ -306,22 +306,14 @@ async fn run_server(
     // When bound via `tailscale:` / `tailscale-only:`, reconcile listeners periodically so
     // Tailscale IPs assigned after boot (or after a tailscaled restart) bind automatically.
     if uses_tailscale {
-        let shutdown = shutdown_signal(parent_pid);
-        tokio::pin!(shutdown);
-        loop {
-            let poll_delay = if listeners.has_bound_tailscale_ip() {
-                Duration::from_secs(15)
-            } else {
-                Duration::from_secs(2)
-            };
-            tokio::select! {
-                _ = &mut shutdown => break,
-                _ = tokio::time::sleep(poll_delay) => {
-                    let desired = resolve_bind_addresses(&bind_spec);
-                    listeners.reconcile(&desired).await;
-                }
-            }
-        }
+        run_reconcile_loop(
+            &mut listeners,
+            || resolve_bind_addresses(&bind_spec),
+            Duration::from_secs(2),
+            Duration::from_secs(15),
+            shutdown_signal(parent_pid),
+        )
+        .await;
     } else {
         shutdown_signal(parent_pid).await;
     }
@@ -330,6 +322,33 @@ async fn run_server(
     storage.mark_clean_shutdown();
     info!("fleetd shut down cleanly");
     Ok(())
+}
+
+async fn run_reconcile_loop<F, S>(
+    listeners: &mut ListenerManager,
+    mut resolve: F,
+    fast_poll: Duration,
+    steady_poll: Duration,
+    shutdown: S,
+) where
+    F: FnMut() -> Vec<String>,
+    S: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    loop {
+        let poll_delay = if listeners.has_bound_tailscale_ip() {
+            steady_poll
+        } else {
+            fast_poll
+        };
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tokio::time::sleep(poll_delay) => {
+                let desired = resolve();
+                listeners.reconcile(&desired).await;
+            }
+        }
+    }
 }
 
 struct ActiveListener {
@@ -379,11 +398,17 @@ impl ListenerManager {
 
         for addr in to_remove {
             if let Some(entry) = self.active.remove(&addr) {
-                if !entry.handle.is_finished() {
+                if entry.handle.is_finished() {
+                    match entry.handle.await {
+                        Ok(Err(e)) => warn!(bind = %addr, error = %e, "listener exited with error"),
+                        Err(e) => warn!(bind = %addr, error = %e, "listener task failed"),
+                        Ok(Ok(())) => {}
+                    }
+                } else {
                     info!(bind = %addr, "stopping listener for removed address");
                     let _ = entry.shutdown_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_millis(200), entry.handle).await;
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(200), entry.handle).await;
             }
         }
 
@@ -706,17 +731,13 @@ mod tests {
             last_snapshot_req_ms: AtomicU64::new(0),
         });
 
-        // Reserve two free ephemeral loopback ports, then release them for ListenerManager.
-        let p1 = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let p2 = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let addr1 = p1.to_string();
-        let addr2 = p2.to_string();
+        // Reserve two distinct ephemeral loopback ports simultaneously before releasing both.
+        let guard1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let guard2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = guard1.local_addr().unwrap().to_string();
+        let addr2 = guard2.local_addr().unwrap().to_string();
+        assert_ne!(addr1, addr2);
+        drop((guard1, guard2));
 
         let mut mgr = ListenerManager::new(state, true, "tailscale-trust");
 
@@ -739,6 +760,86 @@ mod tests {
             std::net::TcpListener::bind(&addr2).is_ok(),
             "removed listener socket should be released"
         );
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_loop_recovers_from_empty_boot_and_transient_bind_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-loop-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let cfg = AgentConfig {
+            db_path: db_path.clone(),
+            ..Default::default()
+        };
+        let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
+        let (tx, _) = broadcast::channel::<BroadcastEvent>(8);
+        let state = Arc::new(AppState {
+            config: RwLock::new(cfg.clone()),
+            config_path: dir.join("config.toml"),
+            latest_snapshot: RwLock::new(None),
+            storage,
+            alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
+            tx,
+            sse_slots: AppState::new_sse_semaphore(),
+            started_at: Instant::now(),
+            last_snapshot_req_ms: AtomicU64::new(0),
+        });
+
+        // Hold a busy socket on addr1 to simulate a transient bind failure (e.g. IPv6 DAD).
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = busy.local_addr().unwrap().to_string();
+        let mut busy_holder = Some(busy);
+
+        let mut mgr = ListenerManager::new(state, true, "tailscale-trust");
+        // Empty initial reconcile (tailscale-only: before interface is up).
+        mgr.reconcile(&[]).await;
+        assert_eq!(mgr.active_count(), 0);
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut stop_tx = Some(stop_tx);
+        let mut tick = 0_usize;
+        let addr1_for_resolve = addr1.clone();
+
+        run_reconcile_loop(
+            &mut mgr,
+            || {
+                tick += 1;
+                match tick {
+                    // Tick 1: still waiting on interface.
+                    1 => Vec::new(),
+                    // Tick 2: address appears while still transiently busy -> bind fails cleanly.
+                    2 => vec![addr1_for_resolve.clone()],
+                    // Tick 3: release transient blocker before next poll -> bind succeeds.
+                    3 => {
+                        busy_holder.take();
+                        vec![addr1_for_resolve.clone()]
+                    }
+                    // Tick 4: bound; signal shutdown to exit loop.
+                    _ => {
+                        if let Some(tx) = stop_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        vec![addr1_for_resolve.clone()]
+                    }
+                }
+            },
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            async move {
+                let _ = stop_rx.await;
+            },
+        )
+        .await;
+
+        assert_eq!(mgr.active_count(), 1);
+        assert!(tokio::net::TcpStream::connect(&addr1).await.is_ok());
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);

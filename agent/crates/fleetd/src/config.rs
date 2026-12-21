@@ -145,12 +145,9 @@ pub fn is_tailscale_ipv6(ip: Ipv6Addr) -> bool {
 pub fn is_tailscale_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_tailscale_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_tailscale_ipv4(mapped);
-            }
-            is_tailscale_ipv6(v6)
-        }
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| is_tailscale_ipv6(v6), is_tailscale_ipv4),
     }
 }
 
@@ -164,15 +161,13 @@ pub fn bind_spec_uses_tailscale(bind: &str) -> bool {
 }
 
 pub fn is_allowed_peer_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || is_tailscale_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return mapped.is_loopback() || is_tailscale_ipv4(mapped);
-            }
-            v6.is_loopback() || is_tailscale_ipv6(v6)
-        }
-    }
+    let is_loopback = match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| v6.is_loopback(), |m| m.is_loopback()),
+    };
+    is_loopback || is_tailscale_ip(ip)
 }
 
 /// Validates the HTTP `Host` header against DNS-rebinding attacks when `tailscale_only` is active.
@@ -223,35 +218,73 @@ pub fn is_allowed_host_header(raw_host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// Filters interface addresses to verified Tailscale interfaces so dynamic listener discovery
+/// never binds a non-Tailscale CGNAT network (e.g. carrier/ISP Wi-Fi, cellular, or another VPN).
+///
+/// An interface qualifies when it is UP + RUNNING (non-loopback) and either:
+/// - its interface name starts with `tailscale` (standard Linux `tailscale0`, including IPv4-only), or
+/// - it is a `POINTOPOINT` tunnel carrying a Tailscale ULA IPv6 address (`fd7a:115c:a1e0::/48`,
+///   such as macOS `utun*` or custom Linux `--tun` names).
+fn select_tailscale_ips(entries: &[(String, u32, IpAddr)]) -> Vec<IpAddr> {
+    let up_running = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+    let loopback = libc::IFF_LOOPBACK as u32;
+    let p2p = libc::IFF_POINTOPOINT as u32;
+
+    let mut verified_ifaces: Vec<&str> = Vec::new();
+    for (name, flags, ip) in entries {
+        if (flags & up_running) != up_running || (flags & loopback) != 0 {
+            continue;
+        }
+        let is_named_tailscale = name.starts_with("tailscale");
+        let is_p2p_with_ts_ula =
+            (flags & p2p) != 0 && matches!(ip, IpAddr::V6(v6) if is_tailscale_ipv6(*v6));
+        if (is_named_tailscale || is_p2p_with_ts_ula) && !verified_ifaces.contains(&name.as_str()) {
+            verified_ifaces.push(name.as_str());
+        }
+    }
+
+    let mut found = Vec::new();
+    for (name, flags, ip) in entries {
+        if (flags & up_running) != up_running || (flags & loopback) != 0 {
+            continue;
+        }
+        if !verified_ifaces.contains(&name.as_str()) {
+            continue;
+        }
+        let is_ts_addr = match ip {
+            IpAddr::V4(v4) => is_tailscale_ipv4(*v4),
+            IpAddr::V6(v6) => is_tailscale_ipv6(*v6),
+        };
+        if is_ts_addr && !found.contains(ip) {
+            found.push(*ip);
+        }
+    }
+    found
+}
+
 /// Detect local Tailscale IPv4/IPv6 addresses via POSIX `getifaddrs`.
 pub fn detect_tailscale_ips() -> Vec<IpAddr> {
-    let mut found = Vec::new();
+    let mut entries = Vec::new();
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
             let mut cur = ifap;
             while !cur.is_null() {
                 let ifa = &*cur;
-                if !ifa.ifa_addr.is_null() {
+                if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                    let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                        .to_string_lossy()
+                        .into_owned();
+                    let flags = ifa.ifa_flags;
                     let family = (*ifa.ifa_addr).sa_family as i32;
                     if family == libc::AF_INET {
                         let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                         let v4 = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                        if is_tailscale_ipv4(v4) {
-                            let ip = IpAddr::V4(v4);
-                            if !found.contains(&ip) {
-                                found.push(ip);
-                            }
-                        }
+                        entries.push((name, flags, IpAddr::V4(v4)));
                     } else if family == libc::AF_INET6 {
                         let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
                         let v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                        if is_tailscale_ipv6(v6) {
-                            let ip = IpAddr::V6(v6);
-                            if !found.contains(&ip) {
-                                found.push(ip);
-                            }
-                        }
+                        entries.push((name, flags, IpAddr::V6(v6)));
                     }
                 }
                 cur = ifa.ifa_next;
@@ -259,7 +292,7 @@ pub fn detect_tailscale_ips() -> Vec<IpAddr> {
             libc::freeifaddrs(ifap);
         }
     }
-    found
+    select_tailscale_ips(&entries)
 }
 
 /// Resolve `bind` string (supports comma-separated specs) into concrete socket addresses.
@@ -407,5 +440,37 @@ mod tests {
         )));
         assert!(!is_tailscale_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(!is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+    }
+
+    #[test]
+    fn select_tailscale_ips_ignores_non_tailscale_cgnat_interfaces() {
+        let up_run = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+        let up_p2p = up_run | (libc::IFF_POINTOPOINT as u32);
+        let down_p2p = libc::IFF_POINTOPOINT as u32;
+
+        let ts_v4 = IpAddr::V4(Ipv4Addr::new(100, 121, 52, 3));
+        let ts_v6: IpAddr = "fd7a:115c:a1e0::e034:3403".parse().unwrap();
+        let wifi_cgnat = IpAddr::V4(Ipv4Addr::new(100, 64, 10, 5));
+        let other_vpn_cgnat = IpAddr::V4(Ipv4Addr::new(100, 65, 0, 2));
+        let down_ts_v4 = IpAddr::V4(Ipv4Addr::new(100, 100, 1, 1));
+
+        // Non-Tailscale Wi-Fi CGNAT, non-Tailscale VPN utun without Tailscale ULA, and DOWN
+        // interfaces must all be excluded; macOS utun with Tailscale ULA and Linux tailscale0
+        // (even IPv4-only) must be included.
+        let entries = vec![
+            ("en0".to_string(), up_run, wifi_cgnat),
+            ("utun3".to_string(), up_p2p, other_vpn_cgnat),
+            ("utun7".to_string(), up_p2p, ts_v4),
+            ("utun7".to_string(), up_p2p, ts_v6),
+            ("tailscale0".to_string(), down_p2p, down_ts_v4),
+        ];
+        assert_eq!(select_tailscale_ips(&entries), vec![ts_v4, ts_v6]);
+
+        // IPv4-only Linux `tailscale0` is still recognized by interface name when UP+RUNNING.
+        let linux_v4_only = vec![
+            ("wlan0".to_string(), up_run, wifi_cgnat),
+            ("tailscale0".to_string(), up_p2p, ts_v4),
+        ];
+        assert_eq!(select_tailscale_ips(&linux_v4_only), vec![ts_v4]);
     }
 }
