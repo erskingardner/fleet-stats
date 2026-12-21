@@ -52,6 +52,7 @@ final class AppUpdater {
     var onPrepareToRelaunch: (() -> Void)?
 
     private var backgroundTask: Task<Void, Never>?
+    private let session: URLSession
     private var notifiedTag: String? {
         get { UserDefaults.standard.string(forKey: "updater.notifiedTag") }
         set { UserDefaults.standard.set(newValue, forKey: "updater.notifiedTag") }
@@ -95,6 +96,13 @@ final class AppUpdater {
     }
 
     init() {
+        self.session = URLSession(
+            configuration: FleetClient.makeSessionConfiguration(
+                requestTimeout: 15,
+                resourceTimeout: 30
+            )
+        )
+
         let d = UserDefaults.standard
         if d.object(forKey: "updater.autoCheck") == nil {
             d.set(true, forKey: "updater.autoCheck")
@@ -173,7 +181,7 @@ final class AppUpdater {
         req.setValue("FleetStats/\(currentVersionString)", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 15
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw UpdateError.message("Could not reach GitHub Releases")
         }
@@ -215,7 +223,7 @@ final class AppUpdater {
 
             // 1. Download SHA256SUMS.txt
             phase = .downloading(0.05)
-            let (sumsData, sumsResp) = try await URLSession.shared.data(from: release.checksumsURL)
+            let (sumsData, sumsResp) = try await session.data(from: release.checksumsURL)
             guard let httpSums = sumsResp as? HTTPURLResponse, (200..<300).contains(httpSums.statusCode),
                   let sumsText = String(data: sumsData, encoding: .utf8) else {
                 throw UpdateError.message("Failed downloading SHA256SUMS.txt")

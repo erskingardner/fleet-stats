@@ -24,17 +24,32 @@ public final class FleetClient: Sendable {
     private let streamSession: URLSession
 
     public init() {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 20
-        cfg.waitsForConnectivity = false
+        let cfg = Self.makeSessionConfiguration(
+            requestTimeout: 10,
+            resourceTimeout: 20
+        )
         self.session = URLSession(configuration: cfg)
 
-        let scfg = URLSessionConfiguration.default
-        scfg.timeoutIntervalForRequest = 45
-        scfg.timeoutIntervalForResource = 60 * 60 * 24
-        scfg.waitsForConnectivity = false
+        let scfg = Self.makeSessionConfiguration(
+            requestTimeout: 45,
+            resourceTimeout: 60 * 60 * 24
+        )
         self.streamSession = URLSession(configuration: scfg)
+    }
+
+    public static func makeSessionConfiguration(
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = requestTimeout
+        cfg.timeoutIntervalForResource = resourceTimeout
+        cfg.waitsForConnectivity = false
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        return cfg
     }
 
     public func fetchHealth(host: FleetHostConfig, token: String = "") async throws -> HealthResponse {
@@ -107,9 +122,9 @@ public final class FleetClient: Sendable {
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
                         guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        guard !payload.isEmpty, let data = payload.data(using: .utf8) else { continue }
-                        if let msg = try? decoder.decode(StreamMessage.self, from: data) {
+                        let payload = line.dropFirst(5).drop(while: { $0 == " " || $0 == "\t" })
+                        guard !payload.isEmpty else { continue }
+                        if let msg = try? decoder.decode(StreamMessage.self, from: Data(payload.utf8)) {
                             continuation.yield(msg)
                         }
                     }
