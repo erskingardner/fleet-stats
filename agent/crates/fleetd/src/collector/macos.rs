@@ -1674,13 +1674,10 @@ fn clamp_pct(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::tests::PROCESS_TEST_LOCK;
     use std::path::Path;
-    use std::sync::Mutex;
 
     const MACH_PORT_RIGHT_SEND: u32 = 0;
-
-    // Serialize tests that inspect process-wide child PIDs or Mach host-port refcounts.
-    static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     unsafe extern "C" {
         fn mach_port_get_refs(
@@ -1950,8 +1947,10 @@ brandnew.999,999999,999999,
 
     #[test]
     fn every_sample_reads_the_disk_totals() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut col = MacosCollector::new();
         for scan in [ProcessScan::Usage, ProcessScan::Skip] {
+            col.prev_disk_io.clear();
             col.collect(scan);
             let totals = &col.prev_disk_io;
             // The startup disk has been read from, or this test would not be running.
