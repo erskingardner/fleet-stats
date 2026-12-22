@@ -551,8 +551,9 @@ fn process_scan_for_tick(
     }
 }
 
-/// Takes a sample and runs the alert rules on it. Alerts and crash reports name the top process of a
-/// sample with high CPU or memory, so such a sample gets a process scan even if `scan` is `Skip`.
+/// Takes a sample, runs the alert rules on it and adds it to the history. Alerts and crash reports name
+/// the top process of a sample with high CPU or memory, so such a sample gets a process scan even if
+/// `scan` is `Skip`. It is also saved at once, because it may be the last one before a crash.
 fn take_sample(
     state: &AppState,
     collector: &mut dyn PlatformCollector,
@@ -560,31 +561,28 @@ fn take_sample(
 ) -> (model::HostSnapshot, Vec<model::FleetEvent>) {
     let CollectionResult { mut snapshot, oom_events } = collector.collect(scan);
     let mut engine = state.alert_engine.blocking_lock();
-    if scan == ProcessScan::Skip && engine.exceeds_cpu_or_memory_threshold(&snapshot) {
+    let high = engine.exceeds_cpu_or_memory_threshold(&snapshot);
+    if scan == ProcessScan::Skip && high {
         (snapshot.cpu.top_processes, snapshot.memory.top_processes, snapshot.disks.top_processes) =
             collector.top_processes_now();
         snapshot.processes_scanned = true;
     }
     let (active_alerts, new_events) = engine.evaluate(&snapshot, &oom_events, &state.storage);
+    drop(engine);
     snapshot.active_alerts = active_alerts;
+    if let Err(e) = state.storage.record_snapshot(&snapshot, high) {
+        warn!(error = %e, "failed persisting telemetry snapshot");
+    }
     (snapshot, new_events)
 }
 
-/// Persists a snapshot, updates `latest_snapshot`, and then broadcasts to SSE subscribers so
-/// any client receiving a broadcast or connecting concurrently sees consistent ordering.
+/// Updates `latest_snapshot`, and then broadcasts to SSE subscribers so any client receiving a
+/// broadcast or connecting concurrently sees consistent ordering.
 async fn publish_snapshot(
     state: &Arc<AppState>,
     snapshot: Arc<model::HostSnapshot>,
     new_events: Vec<model::FleetEvent>,
 ) {
-    let storage = state.storage.clone();
-    let persist_snap = Arc::clone(&snapshot);
-    match tokio::task::spawn_blocking(move || storage.record_snapshot(&persist_snap)).await {
-        Ok(Err(e)) => warn!(error = %e, "failed persisting telemetry snapshot"),
-        Err(e) => warn!(error = %e, "snapshot persistence task failed"),
-        Ok(Ok(())) => {}
-    }
-
     let previous = state
         .latest_snapshot
         .write()
@@ -811,19 +809,17 @@ mod tests {
                 mem_duration_secs: 0,
                 ..Default::default()
             });
-            let (snapshot, events) =
-                take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
+            state.storage.check_boot_and_record_startup("boot-1", 0).unwrap();
+            let (_, events) = take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
             let alerts: Vec<_> = events.into_iter().filter_map(|e| e.process_name).collect();
             assert_eq!(alerts.len(), usize::from(high));
             assert!(alerts.iter().all(|name| name.starts_with("new")), "{alerts:?}");
 
-            // The machine dies before the next sample.
-            state.storage.check_boot_and_record_startup("boot-1", 0).unwrap();
-            state.storage.record_snapshot(&snapshot).unwrap();
+            // The machine dies before the next sample. Only a high one was saved right away.
             let reboot = state.storage.check_boot_and_record_startup("boot-2", 1_700_000_060_000);
             let detail = reboot.unwrap().unwrap().detail;
-            let named = if high { "% (top process: new)" } else { "%" };
-            assert!(detail.ends_with(named), "{detail}");
+            let expected = if high { "% (top process: new)" } else { "since last fleetd heartbeat." };
+            assert!(detail.ends_with(expected), "{detail}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
