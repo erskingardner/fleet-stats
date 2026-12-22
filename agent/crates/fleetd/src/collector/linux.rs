@@ -818,6 +818,11 @@ impl PlatformCollector for LinuxCollector {
             oom_events,
         }
     }
+
+    fn top_processes_now(&mut self) -> TopProcesses {
+        self.scan_processes(false);
+        self.top_processes.clone()
+    }
 }
 
 fn parse_cpu_line(line: &str) -> Option<CpuTicks> {

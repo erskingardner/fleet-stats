@@ -57,6 +57,8 @@ pub type TopProcesses = (Vec<ProcessCpu>, Vec<ProcessMemory>, Vec<ProcessDiskIo>
 pub trait PlatformCollector: Send {
     fn boot_id(&self) -> String;
     fn collect(&mut self, scan: ProcessScan) -> CollectionResult;
+    /// Scans the processes on their own, for a sample that skipped them but turns out to need them.
+    fn top_processes_now(&mut self) -> TopProcesses;
 }
 
 pub fn create_collector() -> Box<dyn PlatformCollector> {

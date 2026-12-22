@@ -1113,6 +1113,11 @@ impl PlatformCollector for MacosCollector {
             oom_events: Vec::new(),
         }
     }
+
+    fn top_processes_now(&mut self) -> TopProcesses {
+        self.scan_processes();
+        self.top_processes.clone()
+    }
 }
 
 fn read_cpu_ticks(host_port: u32) -> Vec<[u32; CPU_STATE_MAX]> {

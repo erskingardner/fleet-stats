@@ -68,11 +68,21 @@ impl AlertEngine {
         })
     }
 
-    /// True when the next sample could fire a CPU or memory alert, which names the top process.
-    pub fn could_fire_next(&self) -> bool {
-        self.is_cpu_or_memory_high()
-            || self.config.cpu_duration_secs == 0
-            || self.config.mem_duration_secs == 0
+    /// True when CPU or memory is over an alert threshold in this sample, which need not have been
+    /// evaluated yet.
+    pub fn exceeds_cpu_or_memory_threshold(&self, snap: &HostSnapshot) -> bool {
+        let c = &self.config;
+        snap.cpu.total_pct >= c.cpu_warn_pct.min(c.cpu_crit_pct)
+            || self.effective_mem_pct(snap) >= c.mem_warn_pct.min(c.mem_crit_pct)
+    }
+
+    /// Memory use, raised to the matching threshold when the system itself reports pressure.
+    fn effective_mem_pct(&self, snap: &HostSnapshot) -> f64 {
+        match snap.memory.pressure_level {
+            PressureLevel::Critical => snap.memory.used_pct.max(self.config.mem_crit_pct),
+            PressureLevel::Warn => snap.memory.used_pct.max(self.config.mem_warn_pct),
+            PressureLevel::Normal => snap.memory.used_pct,
+        }
     }
 
     /// Evaluate sustained thresholds on a new snapshot plus any immediate OOM events.
@@ -115,16 +125,11 @@ impl AlertEngine {
             .top_processes
             .first()
             .map(|p| format!("{} ({})", p.name, format_bytes(p.memory_bytes)));
-        let effective_mem_pct = match snap.memory.pressure_level {
-            PressureLevel::Critical => snap.memory.used_pct.max(self.config.mem_crit_pct),
-            PressureLevel::Warn => snap.memory.used_pct.max(self.config.mem_warn_pct),
-            PressureLevel::Normal => snap.memory.used_pct,
-        };
         self.check_threshold(
             "memory",
             "memory",
             "High Memory Pressure",
-            effective_mem_pct,
+            self.effective_mem_pct(snap),
             self.config.mem_warn_pct,
             self.config.mem_crit_pct,
             self.config.mem_duration_secs,
