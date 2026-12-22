@@ -205,6 +205,29 @@ private final class LoopbackServer: @unchecked Sendable {
     #expect(gbPair.downValue == "1.5")
 }
 
+@Test func menuBarShowsASampleEveryFewSecondsAndCPUJumpsAtOnce() throws {
+    /// Which of these samples (timestamp and CPU) reach the menu bar.
+    func shown(_ samples: [(Int64, Double)]) throws -> [Int64] {
+        var last: HistoryPoint?
+        return try samples.compactMap { timestamp, cpuPct in
+            let point = HistoryPoint(from: try makeSampleSnapshot(timestamp: timestamp, cpuTotalPct: cpuPct))
+            if let last, !point.isDueInMenuBar(after: last) { return nil }
+            last = point
+            return timestamp
+        }
+    }
+
+    // Samples come every 2 seconds, give or take a few milliseconds.
+    #expect(try shown([(0, 10), (2_001, 12), (3_999, 20), (6_002, 14), (8_000, 14), (10_003, 14), (11_998, 14)])
+        == [0, 6_002, 11_998])
+    #expect(try shown([(0, 10), (2_000, 25), (4_000, 10), (6_000, 24)]) == [0, 2_000, 4_000])
+    // An agent set to one sample every 5 seconds must not end up at 10.
+    #expect(try shown([(0, 10), (4_998, 10), (9_999, 10)]) == [0, 4_998, 9_999])
+    // A clock that is set back must not freeze the menu bar, and no timestamp may crash the app.
+    #expect(try shown([(3_600_000, 10), (2_000, 10), (4_000, 10)]) == [3_600_000, 2_000])
+    #expect(try shown([(.min, 10), (.max, 10)]) == [.min, .max])
+}
+
 @Test func semanticVersionComparison() {
     #expect(SemanticVersion("v0.1.7")! > SemanticVersion("0.1.6")!)
     #expect(SemanticVersion("v0.2.0")! > SemanticVersion("v0.1.9")!)

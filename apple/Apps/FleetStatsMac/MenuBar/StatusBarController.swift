@@ -33,6 +33,8 @@ private struct MenuBarStripRenderState: Equatable, Sendable {
     let netDownValue: String
     let netUnit: String
 
+    var alerts: [Bool] { [cpuAlert, ramAlert, ssdAlert] }
+
     init(config: MenuBarStripConfig, summary: HostSummary?) {
         let point = summary?.point
         self.config = config
@@ -390,6 +392,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let onQuit: () -> Void
     private var stripConfig = MenuBarStripConfig.load()
     private var lastRenderedState: MenuBarStripRenderState?
+    private var lastRenderedPoint: HistoryPoint?
 
     init(
         store: FleetStore,
@@ -478,7 +481,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         guard let button = statusItem.button else { return }
         let state = MenuBarStripRenderState(config: stripConfig, summary: summary)
         guard force || state != lastRenderedState else { return }
+        // Small changes wait for a later sample. An alert color doesn't, and while the popover is open the
+        // strip keeps up with the numbers in it.
+        if !force, !store.isShowingDetails, state.alerts == lastRenderedState?.alerts,
+           let point = summary?.point, let lastRenderedPoint, !point.isDueInMenuBar(after: lastRenderedPoint) {
+            return
+        }
         lastRenderedState = state
+        lastRenderedPoint = summary?.point
         button.image = MenuBarStripRenderer.makeImage(for: state)
     }
 
