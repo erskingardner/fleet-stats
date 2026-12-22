@@ -577,7 +577,7 @@ fn process_scan_for_tick(
 
 /// Takes a sample, runs the alert rules on it and adds it to the history. Alerts and crash reports name
 /// the top process of a sample with high CPU or memory, so such a sample gets a process scan even if
-/// `scan` is `Skip`. It is also saved at once, because it may be the last one before a crash.
+/// `scan` is `Skip`.
 fn take_sample(
     state: &AppState,
     collector: &mut dyn PlatformCollector,
@@ -594,7 +594,9 @@ fn take_sample(
     let (active_alerts, new_events) = engine.evaluate(&snapshot, &oom_events, &state.storage);
     drop(engine);
     snapshot.active_alerts = active_alerts;
-    if let Err(e) = state.storage.record_snapshot(&snapshot, high) {
+    // While something is wrong, any sample can be the last one before a crash.
+    let save_now = high || !snapshot.active_alerts.is_empty();
+    if let Err(e) = state.storage.record_snapshot(&snapshot, save_now) {
         warn!(error = %e, "failed persisting telemetry snapshot");
     }
     (snapshot, new_events)
@@ -839,11 +841,48 @@ mod tests {
             assert_eq!(alerts.len(), usize::from(high));
             assert!(alerts.iter().all(|name| name.starts_with("new")), "{alerts:?}");
 
-            // The machine dies before the next sample. Only a high one was saved right away.
+            // The machine dies before the next sample.
+            state.storage.save_samples().unwrap();
             let reboot = state.storage.check_boot_and_record_startup("boot-2", 1_700_000_060_000);
             let detail = reboot.unwrap().unwrap().detail;
-            let expected = if high { "% (top process: new)" } else { "since last fleetd heartbeat." };
-            assert!(detail.ends_with(expected), "{detail}");
+            let named = if high { "% (top process: new)" } else { "%" };
+            assert!(detail.ends_with(named), "{detail}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn samples_are_saved_at_once_while_something_is_wrong() {
+        let now = 1_700_000_000_000;
+        for (mem_used_pct, disk_used_pct, alerts, saved) in [
+            (50.0, 50.0, 0, 0),
+            (96.0, 50.0, 0, 1), // its alert only fires after a minute
+            (50.0, 99.0, 1, 1),
+        ] {
+            let (state, dir) = test_state();
+            let mut sample = test_snapshot(now);
+            sample.memory.used_pct = mem_used_pct;
+            sample.disks.volumes.push(model::DiskVolume {
+                id: "disk1".into(),
+                name: "Data".into(),
+                mount_point: "/data".into(),
+                filesystem: "ext4".into(),
+                is_external: false,
+                is_primary: false,
+                total_bytes: 1_000,
+                used_bytes: 0,
+                free_bytes: 0,
+                used_pct: disk_used_pct,
+                read_bps: 0,
+                write_bps: 0,
+            });
+            let (snapshot, _) = take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
+            assert_eq!(snapshot.active_alerts.len(), alerts);
+
+            // Only sees what a crash would leave behind.
+            let disk = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
+            let points = disk.query_history("15m", now).unwrap().points;
+            assert_eq!(points.len(), saved, "memory {mem_used_pct}%, disk {disk_used_pct}%");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
