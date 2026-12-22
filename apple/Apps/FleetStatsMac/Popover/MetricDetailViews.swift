@@ -466,7 +466,7 @@ struct NetworkDetailView: View {
             VStack(alignment: .leading, spacing: 5) {
                 SectionHeader(title: "Top Network Processes")
                 if snapshot.network.topProcesses.isEmpty {
-                    Text("No active network traffic detected")
+                    Text("No app traffic measured yet")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {

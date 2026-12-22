@@ -99,12 +99,14 @@ public final class FleetClient: Sendable {
         return try FleetJSON.makeDecoder().decode(AlertConfig.self, from: data)
     }
 
+    /// Streams a full snapshot first and mostly summaries after that. Older agents ignore `detail`
+    /// and always send full snapshots.
     public func stream(host: FleetHostConfig, token: String = "") -> AsyncThrowingStream<StreamMessage, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let url: URL
                 do {
-                    url = try validatedURL(path: "/v1/stream", host: host)
+                    url = try validatedURL(path: "/v1/stream?detail=summary", host: host)
                 } catch {
                     continuation.finish(throwing: error)
                     return

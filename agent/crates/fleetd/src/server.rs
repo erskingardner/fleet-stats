@@ -59,6 +59,7 @@ impl BroadcastEvent {
     pub fn from_message(msg: &StreamMessage) -> Option<Self> {
         let event = match msg {
             StreamMessage::Snapshot { .. } => "snapshot",
+            StreamMessage::Summary { .. } => "summary",
             StreamMessage::Event { .. } => "event",
         };
         let json = serde_json::to_string(msg).ok()?;
@@ -75,7 +76,10 @@ pub struct AppState {
     pub latest_snapshot: RwLock<Option<Arc<HostSnapshot>>>,
     pub storage: Arc<Storage>,
     pub alert_engine: Mutex<AlertEngine>,
+    /// Full snapshots. A subscriber here counts as someone watching this host.
     pub tx: broadcast::Sender<BroadcastEvent>,
+    /// Mostly summaries, for clients that asked for `/v1/stream?detail=summary`.
+    pub summary_tx: broadcast::Sender<BroadcastEvent>,
     pub sse_slots: Arc<Semaphore>,
     pub started_at: Instant,
     /// Monotonic milliseconds since `started_at` (+1 so `0` means never requested).
@@ -290,7 +294,15 @@ impl<S: Stream + Unpin> Stream for PermitGuardedStream<S> {
     }
 }
 
-async fn get_stream(State(state): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize)]
+struct StreamQuery {
+    detail: Option<String>,
+}
+
+async fn get_stream(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
     let Ok(permit) = state.sse_slots.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -299,7 +311,10 @@ async fn get_stream(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     };
 
-    let rx = state.tx.subscribe();
+    let rx = match q.detail.as_deref() {
+        Some("summary") => state.summary_tx.subscribe(),
+        _ => state.tx.subscribe(),
+    };
     let initial = state.latest_snapshot.read().await.clone();
 
     let initial_stream = futures_util::stream::iter(initial.into_iter().filter_map(|s| {
@@ -422,6 +437,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_app(token: &str, tailscale_only: bool) -> Router {
+        router(test_state(token, tailscale_only))
+    }
+
+    fn test_state(token: &str, tailscale_only: bool) -> Arc<AppState> {
         let dir = std::env::temp_dir().join(format!(
             "fleetd-srv-test-{}-{}",
             std::process::id(),
@@ -437,19 +456,18 @@ mod tests {
         cfg.db_path = db_path.clone();
 
         let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
-        let (tx, _) = broadcast::channel::<BroadcastEvent>(8);
-        let state = Arc::new(AppState {
+        Arc::new(AppState {
             config: RwLock::new(cfg.clone()),
             config_path: cfg_path,
             latest_snapshot: RwLock::new(None),
             storage,
             alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
-            tx,
+            tx: broadcast::Sender::new(8),
+            summary_tx: broadcast::Sender::new(8),
             sse_slots: AppState::new_sse_semaphore(),
             started_at: Instant::now(),
             last_snapshot_req_ms: AtomicU64::new(0),
-        });
-        router(state)
+        })
     }
 
     fn req_from(ip: IpAddr, builder: axum::http::request::Builder) -> HttpRequest<Body> {
@@ -574,6 +592,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn only_full_streams_count_as_someone_watching() {
+        let state = test_state("", true);
+        let open_stream = |uri: &'static str| {
+            let req = req_from(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                HttpRequest::builder()
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:9470")
+                    .header("x-fleetstats", "1"),
+            );
+            router(state.clone()).oneshot(req)
+        };
+
+        // The app keeps a summary stream open all day, so it must not turn on network scans.
+        let background = open_stream("/v1/stream?detail=summary").await.unwrap();
+        assert_eq!(background.status(), StatusCode::OK);
+        assert_eq!(state.tx.receiver_count(), 0);
+
+        // Older apps send no `detail` and still get everything.
+        let watching = open_stream("/v1/stream").await.unwrap();
+        assert_eq!(watching.status(), StatusCode::OK);
+        assert_eq!(state.tx.receiver_count(), 1);
+        drop(watching);
+        assert_eq!(state.tx.receiver_count(), 0);
+    }
+
     #[test]
     fn broadcast_event_preserves_sse_wire_contract() {
         use crate::model::{AlertSeverity, EventKind, FleetEvent};
@@ -654,6 +699,20 @@ mod tests {
             },
             active_alerts: vec![],
         };
+        let summary = BroadcastEvent::from_message(&StreamMessage::Summary {
+            data: (&snap).into(),
+        })
+        .expect("encode summary");
+        assert_eq!(summary.event, "summary");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&summary.data).expect("valid JSON payload");
+        assert_eq!(parsed["type"], "summary");
+        assert_eq!(parsed["data"]["point"]["timestamp"], 1_700_000_000_000_i64);
+        assert_eq!(parsed["data"]["point"]["cpu_pct"], 12.5);
+        assert_eq!(parsed["data"]["point"]["net_down_bps"], 20);
+        assert_eq!(parsed["data"]["pressure_level"], "normal");
+        assert_eq!(parsed["data"]["active_alerts"], serde_json::json!([]));
+
         let from_ref = BroadcastEvent::from_snapshot(&snap).expect("encode borrowed snapshot");
         let from_msg =
             BroadcastEvent::from_message(&StreamMessage::Snapshot { data: snap })

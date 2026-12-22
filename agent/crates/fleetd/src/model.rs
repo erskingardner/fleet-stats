@@ -236,6 +236,50 @@ pub struct HistoryPoint {
     pub top_mem_proc: Option<String>,
 }
 
+impl From<&HostSnapshot> for HistoryPoint {
+    fn from(snap: &HostSnapshot) -> Self {
+        let swap_used_pct = if snap.memory.swap_total_bytes > 0 {
+            (snap.memory.swap_used_bytes as f64 / snap.memory.swap_total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        Self {
+            timestamp: snap.timestamp,
+            cpu_pct: snap.cpu.total_pct,
+            cpu_max_pct: snap.cpu.total_pct,
+            mem_used_pct: snap.memory.used_pct,
+            mem_max_pct: snap.memory.used_pct,
+            mem_pressure_pct: snap.memory.pressure_pct,
+            swap_used_pct,
+            disk_primary_pct: snap.disks.primary_used_pct,
+            disk_read_bps: snap.disks.total_read_bps,
+            disk_write_bps: snap.disks.total_write_bps,
+            net_up_bps: snap.network.upload_bps,
+            net_down_bps: snap.network.download_bps,
+            top_cpu_proc: snap.cpu.top_processes.first().map(|p| p.name.clone()),
+            top_mem_proc: snap.memory.top_processes.first().map(|p| p.name.clone()),
+        }
+    }
+}
+
+/// The part of a snapshot a client needs while nobody has this host's details open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostSummary {
+    pub point: HistoryPoint,
+    pub pressure_level: PressureLevel,
+    pub active_alerts: Vec<ActiveAlert>,
+}
+
+impl From<&HostSnapshot> for HostSummary {
+    fn from(snap: &HostSnapshot) -> Self {
+        Self {
+            point: snap.into(),
+            pressure_level: snap.memory.pressure_level,
+            active_alerts: snap.active_alerts.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetEvent {
     pub id: i64,
@@ -368,5 +412,6 @@ impl Default for AlertConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamMessage {
     Snapshot { data: HostSnapshot },
+    Summary { data: HostSummary },
     Event { data: FleetEvent },
 }

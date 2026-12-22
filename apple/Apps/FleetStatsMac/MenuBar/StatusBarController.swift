@@ -33,17 +33,18 @@ private struct MenuBarStripRenderState: Equatable, Sendable {
     let netDownValue: String
     let netUnit: String
 
-    init(config: MenuBarStripConfig, snapshot: HostSnapshot?) {
+    init(config: MenuBarStripConfig, summary: HostSummary?) {
+        let point = summary?.point
         self.config = config
-        self.cpuValue = snapshot.map { ByteFormatters.percent($0.cpu.totalPct) } ?? "--%"
-        self.cpuAlert = (snapshot?.cpu.totalPct ?? 0) >= 92
-        self.ramValue = snapshot.map { ByteFormatters.percent($0.memory.usedPct) } ?? "--%"
-        self.ramAlert = snapshot?.memory.pressureLevel == .critical
-        self.ssdValue = snapshot.map { ByteFormatters.percent($0.disks.primaryUsedPct) } ?? "--%"
-        self.ssdAlert = (snapshot?.disks.primaryUsedPct ?? 0) >= 93
+        self.cpuValue = point.map { ByteFormatters.percent($0.cpuPct) } ?? "--%"
+        self.cpuAlert = (point?.cpuPct ?? 0) >= 92
+        self.ramValue = point.map { ByteFormatters.percent($0.memUsedPct) } ?? "--%"
+        self.ramAlert = summary?.pressureLevel == .critical
+        self.ssdValue = point.map { ByteFormatters.percent($0.diskPrimaryPct) } ?? "--%"
+        self.ssdAlert = (point?.diskPrimaryPct ?? 0) >= 93
         let paired = ByteFormatters.pairedMenuRates(
-            up: snapshot?.network.uploadBps ?? 0,
-            down: snapshot?.network.downloadBps ?? 0
+            up: point?.netUpBps ?? 0,
+            down: point?.netDownBps ?? 0
         )
         self.netUpValue = paired.upValue
         self.netDownValue = paired.downValue
@@ -274,7 +275,8 @@ struct MenuBarStripView: View {
     let config: MenuBarStripConfig
     let onSelectZone: (MetricTab) -> Void
 
-    private var snap: HostSnapshot? { store.localSnapshot }
+    private var summary: HostSummary? { store.localSummary }
+    private var point: HistoryPoint? { summary?.point }
 
     static let percentColumnWidth: CGFloat = 35
     static let networkColumnWidth: CGFloat = 59
@@ -286,24 +288,24 @@ struct MenuBarStripView: View {
             if config.showCPU {
                 percentColumn(
                     label: "CPU",
-                    value: snap.map { ByteFormatters.percent($0.cpu.totalPct) } ?? "--%",
-                    isAlert: (snap?.cpu.totalPct ?? 0) >= 92
+                    value: point.map { ByteFormatters.percent($0.cpuPct) } ?? "--%",
+                    isAlert: (point?.cpuPct ?? 0) >= 92
                 )
             }
 
             if config.showRAM {
                 percentColumn(
                     label: "RAM",
-                    value: snap.map { ByteFormatters.percent($0.memory.usedPct) } ?? "--%",
-                    isAlert: snap?.memory.pressureLevel == .critical
+                    value: point.map { ByteFormatters.percent($0.memUsedPct) } ?? "--%",
+                    isAlert: summary?.pressureLevel == .critical
                 )
             }
 
             if config.showSSD {
                 percentColumn(
                     label: "SSD",
-                    value: snap.map { ByteFormatters.percent($0.disks.primaryUsedPct) } ?? "--%",
-                    isAlert: (snap?.disks.primaryUsedPct ?? 0) >= 93
+                    value: point.map { ByteFormatters.percent($0.diskPrimaryPct) } ?? "--%",
+                    isAlert: (point?.diskPrimaryPct ?? 0) >= 93
                 )
             }
 
@@ -335,8 +337,8 @@ struct MenuBarStripView: View {
 
     private var networkColumn: some View {
         let paired = ByteFormatters.pairedMenuRates(
-            up: snap?.network.uploadBps ?? 0,
-            down: snap?.network.downloadBps ?? 0
+            up: point?.netUpBps ?? 0,
+            down: point?.netDownBps ?? 0
         )
         return VStack(alignment: .leading, spacing: 0.5) {
             networkRow(
@@ -458,23 +460,23 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         stripConfig = MenuBarStripConfig.load()
         statusItem.length = MenuBarStripRenderer.contentWidth(for: stripConfig)
             + MenuBarStripRenderer.statusItemHorizontalPadding
-        renderStrip(snapshot: store.localSnapshot, force: true)
+        renderStrip(summary: store.localSummary, force: true)
     }
 
     private func observeStoreChanges() {
-        let snapshot = withObservationTracking {
-            store.localSnapshot
+        let summary = withObservationTracking {
+            store.localSummary
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.observeStoreChanges()
             }
         }
-        renderStrip(snapshot: snapshot)
+        renderStrip(summary: summary)
     }
 
-    private func renderStrip(snapshot: HostSnapshot?, force: Bool = false) {
+    private func renderStrip(summary: HostSummary?, force: Bool = false) {
         guard let button = statusItem.button else { return }
-        let state = MenuBarStripRenderState(config: stripConfig, snapshot: snapshot)
+        let state = MenuBarStripRenderState(config: stripConfig, summary: summary)
         guard force || state != lastRenderedState else { return }
         lastRenderedState = state
         button.image = MenuBarStripRenderer.makeImage(for: state)
@@ -571,8 +573,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             startEventMonitor()
+            store.isShowingDetails = true
         }
         if let hostID = store.selectedHost?.id {
+            store.refreshSnapshot(for: hostID)
             Task {
                 await store.refreshHistory(for: hostID, window: store.selectedWindow)
                 await store.refreshEvents(for: hostID)
@@ -627,5 +631,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         // Tear down the SwiftUI hosting controller while closed so PopoverRootView,
         // Swift Charts, and AttributeGraph stop consuming CPU and RAM every 2s.
         popover.contentViewController = nil
+        store.isShowingDetails = false
     }
 }
