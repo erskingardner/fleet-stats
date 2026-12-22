@@ -5,6 +5,9 @@ use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::Mutex;
 
+/// How often `last_seen_ms` is saved.
+const HEARTBEAT_MS: i64 = 60_000;
+
 pub struct Storage {
     conn: Mutex<Connection>,
     raw_retention_ms: i64,
@@ -145,13 +148,14 @@ impl Storage {
 
         if let Some(old_boot) = prev_boot {
             if old_boot != boot_id && prev_clean.as_deref() != Some("1") {
-                // Find peak memory & top process from the last 5 minutes before last_seen
+                // Find peak memory & top process from 5 minutes before last_seen up to the crash. The
+                // last samples can be newer than last_seen by up to a heartbeat.
                 let detail = if let Some(seen) = prev_seen {
                     let window_start = seen - 300_000;
                     let pre_crash: Option<(f64, Option<String>)> = conn
                         .query_row(
                             "SELECT MAX(mem_used_pct), top_mem_proc FROM samples_raw WHERE ts BETWEEN ?1 AND ?2 ORDER BY mem_used_pct DESC LIMIT 1",
-                            params![window_start, seen],
+                            params![window_start, seen + HEARTBEAT_MS],
                             |r| Ok((r.get::<_, Option<f64>>(0)?.unwrap_or(0.0), r.get(1)?)),
                         )
                         .ok();
@@ -217,7 +221,7 @@ impl Storage {
             let mut last_prune = self.last_prune_ms.lock().map_err(|e| e.to_string())?;
             let bucket_ts = (snap.timestamp / 60_000) * 60_000;
             let should_rollup = bucket_ts >= *last_bucket;
-            let should_prune = snap.timestamp - *last_prune >= 60_000;
+            let should_prune = snap.timestamp - *last_prune >= HEARTBEAT_MS;
 
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -649,7 +653,12 @@ mod tests {
             .unwrap()
             .expect("should detect unexpected reboot");
         assert_eq!(reboot_ev.kind, EventKind::UnexpectedReboot);
-        assert!(reboot_ev.detail.contains("leaky-worker"));
+        // The peak came after the last heartbeat, which is only saved once a minute.
+        assert!(
+            reboot_ev.detail.contains("98.2% (top process: leaky-worker)"),
+            "{}",
+            reboot_ev.detail
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
