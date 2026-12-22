@@ -584,6 +584,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             startEventMonitor()
             store.isShowingDetails = true
+            // The strip may have skipped the sample that the popover shows now.
+            renderStrip(summary: store.localSummary)
         }
         if let hostID = store.selectedHost?.id {
             store.refreshSnapshot(for: hostID)
