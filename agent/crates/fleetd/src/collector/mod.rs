@@ -169,17 +169,19 @@ mod tests {
         // the time since the skipped sample, it would come out several times too high.
         burn(Duration::from_millis(100));
         let scanned = col.collect(ProcessScan::Usage).snapshot;
-        let own_pct = scanned
+        let own = scanned
             .cpu
             .top_processes
             .iter()
             .find(|p| p.pid == std::process::id())
-            .map(|p| p.cpu_pct)
             .expect("a process that keeps every core busy is a top process");
         let all_cores_pct = scanned.cpu.cores.len() as f64 * 100.0;
         assert!(
-            own_pct <= all_cores_pct * 1.1,
-            "{own_pct:.0}% is more than all cores together ({all_cores_pct:.0}%)"
+            own.cpu_pct <= all_cores_pct * 1.1,
+            "{:.0}% is more than all cores together ({all_cores_pct:.0}%)",
+            own.cpu_pct
         );
+        assert!(own.name.starts_with("fleetd"), "wrong name: {}", own.name);
+        assert_eq!(Some(&own.user), lookup_username_for_uid(unsafe { libc::geteuid() }).as_ref());
     }
 }
