@@ -75,6 +75,9 @@ pub struct HostSnapshot {
     pub disks: DiskMetrics,
     pub network: NetworkMetrics,
     pub active_alerts: Vec<ActiveAlert>,
+    /// False when the CPU, memory and disk lists repeat those of an earlier sample.
+    #[serde(skip)]
+    pub processes_scanned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +235,7 @@ pub struct HistoryPoint {
     pub disk_write_bps: u64,
     pub net_up_bps: u64,
     pub net_down_bps: u64,
+    // None when this sample did not look at the processes.
     pub top_cpu_proc: Option<String>,
     pub top_mem_proc: Option<String>,
 }
@@ -243,6 +247,8 @@ impl From<&HostSnapshot> for HistoryPoint {
         } else {
             0.0
         };
+        // A name from an earlier sample could blame the wrong process for this one.
+        let if_scanned = |name: Option<&String>| name.filter(|_| snap.processes_scanned).cloned();
         Self {
             timestamp: snap.timestamp,
             cpu_pct: snap.cpu.total_pct,
@@ -256,8 +262,8 @@ impl From<&HostSnapshot> for HistoryPoint {
             disk_write_bps: snap.disks.total_write_bps,
             net_up_bps: snap.network.upload_bps,
             net_down_bps: snap.network.download_bps,
-            top_cpu_proc: snap.cpu.top_processes.first().map(|p| p.name.clone()),
-            top_mem_proc: snap.memory.top_processes.first().map(|p| p.name.clone()),
+            top_cpu_proc: if_scanned(snap.cpu.top_processes.first().map(|p| &p.name)),
+            top_mem_proc: if_scanned(snap.memory.top_processes.first().map(|p| &p.name)),
         }
     }
 }

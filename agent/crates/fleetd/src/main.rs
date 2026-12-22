@@ -530,7 +530,8 @@ fn should_collect_net_procs(
 }
 
 /// Scanning every process is most of what a sample costs. While nobody watches and nothing is high,
-/// the lists only feed history and the last known stats, which can be this old.
+/// the lists only feed the last known stats, which can be this old. History only stores names that
+/// belong to the sample itself.
 const IDLE_SCAN_SECS: u64 = 10;
 
 /// `instant_cpu_alert`: a CPU alert without a waiting time names the busiest process of a single
@@ -562,6 +563,7 @@ fn take_sample(
     if scan == ProcessScan::Skip && engine.exceeds_cpu_or_memory_threshold(&snapshot) {
         (snapshot.cpu.top_processes, snapshot.memory.top_processes, snapshot.disks.top_processes) =
             collector.top_processes_now();
+        snapshot.processes_scanned = true;
     }
     let (active_alerts, new_events) = engine.evaluate(&snapshot, &oom_events, &state.storage);
     snapshot.active_alerts = active_alerts;
@@ -707,6 +709,7 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
+            processes_scanned: true,
         }
     }
 
@@ -775,9 +778,10 @@ mod tests {
             String::new()
         }
 
-        fn collect(&mut self, _: ProcessScan) -> CollectionResult {
+        fn collect(&mut self, scan: ProcessScan) -> CollectionResult {
             let mut snapshot = self.0.clone();
             (snapshot.cpu.top_processes, snapshot.memory.top_processes, _) = Self::top_process("old");
+            snapshot.processes_scanned = scan != ProcessScan::Skip;
             CollectionResult { snapshot, oom_events: vec![] }
         }
 
@@ -789,11 +793,11 @@ mod tests {
     #[test]
     fn alerts_and_crash_reports_name_the_top_process_of_the_first_high_sample() {
         use model::PressureLevel::{Critical, Normal};
-        for (cpu_pct, mem_pct, pressure_level, top) in [
-            (50.0, 50.0, Normal, "old"),
-            (95.0, 50.0, Normal, "new"),
-            (50.0, 96.0, Normal, "new"),
-            (50.0, 50.0, Critical, "new"),
+        for (cpu_pct, mem_pct, pressure_level, high) in [
+            (50.0, 50.0, Normal, false),
+            (95.0, 50.0, Normal, true),
+            (50.0, 96.0, Normal, true),
+            (50.0, 50.0, Critical, true),
         ] {
             let (state, dir) = test_state();
             let mut sample = test_snapshot(1_700_000_000_000);
@@ -810,7 +814,7 @@ mod tests {
             let (snapshot, events) =
                 take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
             let alerts: Vec<_> = events.into_iter().filter_map(|e| e.process_name).collect();
-            assert_eq!(alerts.len(), usize::from(top == "new"));
+            assert_eq!(alerts.len(), usize::from(high));
             assert!(alerts.iter().all(|name| name.starts_with("new")), "{alerts:?}");
 
             // The machine dies before the next sample.
@@ -818,7 +822,8 @@ mod tests {
             state.storage.record_snapshot(&snapshot).unwrap();
             let reboot = state.storage.check_boot_and_record_startup("boot-2", 1_700_000_060_000);
             let detail = reboot.unwrap().unwrap().detail;
-            assert!(detail.contains(&format!("top process: {top}")), "{detail}");
+            let named = if high { "% (top process: new)" } else { "%" };
+            assert!(detail.ends_with(named), "{detail}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

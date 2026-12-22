@@ -1106,6 +1106,7 @@ impl PlatformCollector for MacosCollector {
             disks,
             network,
             active_alerts: Vec::new(),
+            processes_scanned: scan != ProcessScan::Skip,
         };
 
         CollectionResult {

@@ -156,12 +156,14 @@ mod tests {
         };
         let mut col = create_collector();
         let first = col.collect(ProcessScan::Usage).snapshot;
+        assert!(first.processes_scanned);
         assert!(first.cpu.top_processes.is_empty(), "no rates from a single scan");
         assert!(!first.memory.top_processes.is_empty());
 
         burn(Duration::from_millis(400));
         let skipped = col.collect(ProcessScan::Skip).snapshot;
         assert_eq!(pids(&skipped), pids(&first));
+        assert!(!skipped.processes_scanned);
 
         // CPU used since the last scan has to be spread over the time since that scan. Spread over
         // the time since the skipped sample, it would come out several times too high.
