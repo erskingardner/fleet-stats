@@ -9,10 +9,6 @@ use tracing::warn;
 /// How often `last_seen_ms` is saved.
 const HEARTBEAT_MS: i64 = 60_000;
 
-/// How long a sample may wait in memory. Saving fifteen at once writes about as many database pages as
-/// saving one.
-const SAVE_INTERVAL_MS: i64 = 30_000;
-
 pub struct Storage {
     conn: Mutex<Connection>,
     unsaved: Mutex<Vec<HistoryPoint>>,
@@ -226,22 +222,14 @@ impl Storage {
         }
     }
 
-    /// Adds a sample to the history. It is saved with the next batch, or right away if `save_now`.
+    /// Adds a sample to the history. Unless `save_now`, it stays in memory until the next `save_samples`.
     pub fn record_snapshot(&self, snap: &HostSnapshot, save_now: bool) -> Result<(), String> {
-        let waited_ms = {
-            let mut unsaved = self.unsaved.lock().map_err(|e| e.to_string())?;
-            unsaved.push(snap.into());
-            snap.timestamp - unsaved[0].timestamp
-        };
-        // Negative after the clock was set back.
-        if save_now || !(0..SAVE_INTERVAL_MS).contains(&waited_ms) {
-            self.save_samples()?;
-        }
-        Ok(())
+        self.unsaved.lock().map_err(|e| e.to_string())?.push(snap.into());
+        if save_now { self.save_samples() } else { Ok(()) }
     }
 
     /// Saves the samples that are still only in memory.
-    fn save_samples(&self) -> Result<(), String> {
+    pub fn save_samples(&self) -> Result<(), String> {
         // Locked until they are in the database, so that a query cannot miss them in between.
         let mut unsaved = self.unsaved.lock().map_err(|e| e.to_string())?;
         let samples = std::mem::take(&mut *unsaved);
@@ -711,28 +699,24 @@ mod tests {
         };
 
         let t0 = 28_333_334 * 60_000_i64; // start of a minute
-        for (offset_ms, save_now, expected) in [
-            (0, false, 0),
-            (2_000, false, 0),
-            (29_999, false, 0),
-            (30_000, false, 4), // the first one has waited for 30 seconds
-            (32_000, false, 4),
-            (34_000, true, 6), // memory is high
-            (36_000, false, 6),
-            (-20_000, false, 8), // the clock was set back
-            (38_000, false, 8),
+        for (offset_ms, cpu, save_now, expected) in [
+            (0, 10.0, false, 0),
+            (2_000, 20.0, false, 0),
+            (4_000, 30.0, true, 3), // memory is high
+            (6_000, 40.0, false, 3),
+            (-20_000, 90.0, false, 3), // the clock was set back
         ] {
-            st.record_snapshot(&sample_snapshot(t0 + offset_ms, 50.0, 50.0), save_now).unwrap();
+            st.record_snapshot(&sample_snapshot(t0 + offset_ms, cpu, 50.0), save_now).unwrap();
             assert_eq!(saved(), expected, "at +{offset_ms} ms");
         }
+        st.save_samples().unwrap();
+        assert_eq!(saved(), 5);
 
-        let history = |window| st.query_history(window, t0 + 40_000).unwrap().points;
-        assert_eq!(history("15m").len(), 9, "a query also finds the sample that was not saved yet");
-        assert_eq!(history("6h").len(), 1, "samples do not change earlier minutes");
-
-        st.record_snapshot(&sample_snapshot(t0 + 40_000, 50.0, 50.0), false).unwrap();
-        st.mark_clean_shutdown();
-        assert_eq!(saved(), 10, "a clean shutdown loses nothing");
+        st.record_snapshot(&sample_snapshot(t0 + 8_000, 50.0, 50.0), false).unwrap();
+        let history = |window| st.query_history(window, t0 + 10_000).unwrap().points;
+        assert_eq!(history("15m").len(), 6, "a query also finds the sample that was not saved yet");
+        let minutes: Vec<_> = history("6h").iter().map(|p| (p.timestamp, p.cpu_pct)).collect();
+        assert_eq!(minutes, [(t0, 30.0)], "each sample counts once, and never for an earlier minute");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
