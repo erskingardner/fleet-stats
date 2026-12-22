@@ -68,6 +68,13 @@ impl AlertEngine {
         })
     }
 
+    /// True when the next sample could fire a CPU or memory alert, which names the top process.
+    pub fn could_fire_next(&self) -> bool {
+        self.is_cpu_or_memory_high()
+            || self.config.cpu_duration_secs == 0
+            || self.config.mem_duration_secs == 0
+    }
+
     /// Evaluate sustained thresholds on a new snapshot plus any immediate OOM events.
     /// Returns `(active_alerts, newly_emitted_events)`.
     pub fn evaluate(

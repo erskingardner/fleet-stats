@@ -1,4 +1,7 @@
-use crate::collector::{CollectionResult, OomEvent, PlatformCollector, resolve_uid, top_k_by};
+use crate::collector::{
+    CollectionResult, OomEvent, PlatformCollector, ProcessScan, ProcessTotals, TopProcesses,
+    resolve_uid, top_k_by,
+};
 use crate::model::{
     CoreKind, CoreUsage, CpuMetrics, DiskMetrics, DiskVolume, HostInfo, HostSnapshot,
     MemoryMetrics, NetworkInterface, NetworkMetrics, OsKind, PressureLevel, ProcessCpu,
@@ -16,12 +19,6 @@ use std::time::Instant;
 
 const MAX_UID_CACHE_ENTRIES: usize = 2048;
 const TOP_PROCESS_LIMIT: usize = 12;
-
-struct PrevProc {
-    cpu_jiffies: u64,
-    disk_read: u64,
-    disk_write: u64,
-}
 
 #[derive(Default, Clone, Copy)]
 struct CpuTicks {
@@ -63,7 +60,9 @@ pub struct LinuxCollector {
     prev_sample_at: Option<Instant>,
     prev_total_ticks: Option<CpuTicks>,
     prev_core_ticks: Vec<CpuTicks>,
-    prev_procs: HashMap<u32, PrevProc>,
+    prev_scan_at: Option<Instant>,
+    prev_procs: HashMap<u32, ProcessTotals>,
+    top_processes: TopProcesses,
     uid_cache: HashMap<u32, String>,
     prev_disk_io: HashMap<String, (u64, u64)>,
     prev_if_bytes: HashMap<String, (u64, u64)>,
@@ -97,7 +96,9 @@ impl LinuxCollector {
             prev_sample_at: None,
             prev_total_ticks: None,
             prev_core_ticks: Vec::new(),
+            prev_scan_at: None,
             prev_procs: HashMap::new(),
+            top_processes: TopProcesses::default(),
             uid_cache: HashMap::new(),
             prev_disk_io: HashMap::new(),
             prev_if_bytes: HashMap::new(),
@@ -177,17 +178,12 @@ impl LinuxCollector {
         (total_pct, user_pct, system_pct, iowait_pct, idle_pct, cores)
     }
 
-    fn collect_processes(
+    /// Refreshes `top_processes`. Returns which process owns each open socket and the names of those
+    /// processes, both empty unless `collect_net_procs`.
+    fn scan_processes(
         &mut self,
-        dt_secs: f64,
         collect_net_procs: bool,
-    ) -> (
-        Vec<ProcessCpu>,
-        Vec<ProcessMemory>,
-        Vec<ProcessDiskIo>,
-        HashMap<u64, u32>,
-        HashMap<u32, String>,
-    ) {
+    ) -> (HashMap<u64, u32>, HashMap<u32, String>) {
         struct CpuCandidate {
             pid: u32,
             name: String,
@@ -207,6 +203,12 @@ impl LinuxCollector {
             total_bps: u64,
         }
 
+        let now = Instant::now();
+        let dt_secs = self
+            .prev_scan_at
+            .replace(now)
+            .map_or(0.0, |prev| now.duration_since(prev).as_secs_f64());
+
         if self.uid_cache.len() > MAX_UID_CACHE_ENTRIES {
             self.uid_cache.clear();
         }
@@ -220,13 +222,8 @@ impl LinuxCollector {
         let entries = match fs::read_dir("/proc") {
             Ok(e) => e,
             Err(_) => {
-                return (
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    inode_to_pid,
-                    socket_pid_names,
-                );
+                self.top_processes = TopProcesses::default();
+                return (inode_to_pid, socket_pid_names);
             }
         };
 
@@ -247,16 +244,18 @@ impl LinuxCollector {
                 None => continue,
             };
 
-            let cpu_jiffies = utime.saturating_add(stime);
+            let cpu_secs = utime.saturating_add(stime) as f64 / self.clk_tck;
             let mem_bytes = rss_pages.saturating_mul(self.page_size);
             let (disk_read, disk_write) = read_proc_io(&proc_dir).unwrap_or((0, 0));
 
-            if dt_secs > 0.05
-                && let Some(prev) = self.prev_procs.get(&pid)
-            {
-                let d_jiffies = cpu_jiffies.saturating_sub(prev.cpu_jiffies);
-                let cpu_secs = d_jiffies as f64 / self.clk_tck;
-                let cpu_pct = (cpu_secs / dt_secs) * 100.0;
+            let totals = ProcessTotals {
+                cpu_ns: (cpu_secs * 1_000_000_000.0) as u64,
+                disk_read,
+                disk_write,
+            };
+            if dt_secs > 0.05 {
+                let (cpu_pct, r_bps, w_bps) =
+                    totals.rates_since(self.prev_procs.get(&pid), dt_secs);
                 if cpu_pct >= 0.05 {
                     cpu_candidates.push(CpuCandidate {
                         pid,
@@ -266,8 +265,6 @@ impl LinuxCollector {
                     });
                 }
 
-                let r_bps = (disk_read.saturating_sub(prev.disk_read) as f64 / dt_secs) as u64;
-                let w_bps = (disk_write.saturating_sub(prev.disk_write) as f64 / dt_secs) as u64;
                 let total_bps = r_bps.saturating_add(w_bps);
                 if total_bps > 0 {
                     disk_candidates.push(DiskCandidate {
@@ -309,14 +306,7 @@ impl LinuxCollector {
                 }
             }
 
-            next_prev.insert(
-                pid,
-                PrevProc {
-                    cpu_jiffies,
-                    disk_read,
-                    disk_write,
-                },
-            );
+            next_prev.insert(pid, totals);
         }
 
         self.prev_procs = next_prev;
@@ -370,7 +360,8 @@ impl LinuxCollector {
             })
             .collect();
 
-        (cpu_list, mem_list, disk_list, inode_to_pid, socket_pid_names)
+        self.top_processes = (cpu_list, mem_list, disk_list);
+        (inode_to_pid, socket_pid_names)
     }
 
     fn collect_memory(&self, top_processes: Vec<ProcessMemory>) -> MemoryMetrics {
@@ -767,7 +758,7 @@ impl PlatformCollector for LinuxCollector {
         self.boot_id.clone()
     }
 
-    fn collect(&mut self, collect_net_procs: bool) -> CollectionResult {
+    fn collect(&mut self, scan: ProcessScan) -> CollectionResult {
         let now = Instant::now();
         let dt_secs = self
             .prev_sample_at
@@ -777,8 +768,12 @@ impl PlatformCollector for LinuxCollector {
 
         let (total_pct, user_pct, system_pct, iowait_pct, idle_pct, cores) = self.collect_cpu();
         let load_avg = read_linux_loadavg();
-        let (top_cpu, top_mem, top_disk, inode_to_pid, socket_pid_names) =
-            self.collect_processes(dt_secs, collect_net_procs);
+        let collect_net_procs = scan == ProcessScan::UsageAndTraffic;
+        let (inode_to_pid, socket_pid_names) = match scan {
+            ProcessScan::Skip => Default::default(),
+            _ => self.scan_processes(collect_net_procs),
+        };
+        let (top_cpu, top_mem, top_disk) = self.top_processes.clone();
         let memory = self.collect_memory(top_mem);
         let disks = self.collect_disks(dt_secs, top_disk);
         let network =

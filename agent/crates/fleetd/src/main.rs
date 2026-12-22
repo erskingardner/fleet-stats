@@ -7,6 +7,7 @@ mod storage;
 
 use alerts::AlertEngine;
 use clap::{Parser, Subcommand};
+use collector::ProcessScan;
 use config::{
     AgentConfig, bind_spec_uses_tailscale, default_config_path, is_tailscale_ip,
     resolve_bind_addresses,
@@ -146,9 +147,9 @@ async fn main() {
         },
         Commands::Snapshot => {
             let mut col = collector::create_collector();
-            let _ = col.collect(true);
+            let _ = col.collect(ProcessScan::UsageAndTraffic);
             std::thread::sleep(Duration::from_millis(500));
-            let res = col.collect(true);
+            let res = col.collect(ProcessScan::UsageAndTraffic);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&res.snapshot).unwrap_or_default()
@@ -220,7 +221,7 @@ async fn run_server(
     }
 
     // Prime initial counters so first published tick has valid deltas
-    let _ = platform_collector.collect(false);
+    let _ = platform_collector.collect(ProcessScan::Usage);
 
     let (tx, _) = broadcast::channel::<BroadcastEvent>(64);
     let bind_spec = cfg.bind.clone();
@@ -255,7 +256,7 @@ async fn run_server(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let collector = Arc::new(std::sync::Mutex::new(platform_collector));
 
-        loop {
+        for tick in 0..=u64::MAX {
             ticker.tick().await;
             let collect_net_procs = should_collect_net_procs(
                 sampler_state.tx.receiver_count() > 0,
@@ -263,11 +264,14 @@ async fn run_server(
                 sampler_state.monotonic_ms(),
                 interval_secs,
             );
+            let alert_could_fire = sampler_state.alert_engine.lock().await.could_fire_next();
+            let scan =
+                process_scan_for_tick(tick, interval_secs, collect_net_procs, alert_could_fire);
 
             let col_clone = collector.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let mut guard = col_clone.lock().unwrap();
-                guard.collect(collect_net_procs)
+                guard.collect(scan)
             })
             .await;
 
@@ -534,6 +538,25 @@ fn should_collect_net_procs(
     now_mono_ms.saturating_sub(last_req_ms) < window_ms
 }
 
+/// Scanning every process is most of what a sample costs. While nobody watches and no alert needs a
+/// process name, the lists only feed history and the last known stats, which can be this old.
+const IDLE_SCAN_SECS: u64 = 10;
+
+fn process_scan_for_tick(
+    tick: u64,
+    interval_secs: u64,
+    collect_net_procs: bool,
+    alert_could_fire: bool,
+) -> ProcessScan {
+    if collect_net_procs {
+        ProcessScan::UsageAndTraffic
+    } else if alert_could_fire || tick.is_multiple_of((IDLE_SCAN_SECS / interval_secs).max(1)) {
+        ProcessScan::Usage
+    } else {
+        ProcessScan::Skip
+    }
+}
+
 /// Persists a snapshot, updates `latest_snapshot`, and then broadcasts to SSE subscribers so
 /// any client receiving a broadcast or connecting concurrently sees consistent ordering.
 async fn publish_snapshot(
@@ -590,6 +613,7 @@ async fn publish_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::AlertConfig;
 
     fn test_state() -> (Arc<AppState>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
@@ -690,6 +714,45 @@ mod tests {
         // Large sampler interval (20s) scales window to 6 * 20s = 120s so baselines form.
         assert!(should_collect_net_procs(false, req_at_10s, 125_000, 20));
         assert!(!should_collect_net_procs(false, req_at_10s, 130_000, 20));
+    }
+
+    #[test]
+    fn idle_hosts_scan_processes_every_ten_seconds() {
+        let scans = |interval_secs, collect_net_procs, alert_could_fire| {
+            (0..6)
+                .map(|tick| {
+                    process_scan_for_tick(tick, interval_secs, collect_net_procs, alert_could_fire)
+                })
+                .collect::<Vec<_>>()
+        };
+        use ProcessScan::{Skip, Usage, UsageAndTraffic};
+        assert_eq!(scans(2, false, false), [Usage, Skip, Skip, Skip, Skip, Usage]);
+        // A slower sampler scans on every sample.
+        assert_eq!(scans(15, false, false), [Usage; 6]);
+        // An alert must name the process that is busy now, and a viewer sees live lists.
+        assert_eq!(scans(2, false, true), [Usage; 6]);
+        assert_eq!(scans(2, true, false), [UsageAndTraffic; 6]);
+    }
+
+    #[test]
+    fn an_alert_could_fire_next_once_memory_is_high_or_without_a_waiting_time() {
+        let (state, dir) = test_state();
+        let mut engine = AlertEngine::new(AlertConfig::default());
+        engine.evaluate(&test_snapshot(0), &[], &state.storage);
+        assert!(!engine.could_fire_next());
+
+        let mut high = test_snapshot(2_000);
+        high.memory.used_pct = 96.0;
+        engine.evaluate(&high, &[], &state.storage);
+        assert!(engine.could_fire_next());
+
+        for config in [
+            AlertConfig { cpu_duration_secs: 0, ..Default::default() },
+            AlertConfig { mem_duration_secs: 0, ..Default::default() },
+        ] {
+            assert!(AlertEngine::new(config).could_fire_next());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
