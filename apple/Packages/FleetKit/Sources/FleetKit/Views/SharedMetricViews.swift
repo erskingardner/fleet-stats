@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Lightweight Fritsch-Carlson monotone cubic spline builder for SwiftUI `Canvas` charts.
+/// Lightweight Fritsch-Carlson monotone cubic spline builder for the history charts.
 /// Matches Swift Charts' `.interpolationMethod(.monotone)` without overshooting `[0, maxY]`
 /// while avoiding Swift Charts' ~45x per-frame layout overhead and framework memory footprint.
 enum ChartCurve {
@@ -108,18 +108,6 @@ enum ChartCurve {
         return area
     }
 
-    static func drawGrid(in ctx: inout GraphicsContext, plotRect: CGRect) {
-        let gridColor = Color.secondary.opacity(0.22)
-        let style = StrokeStyle(lineWidth: 0.5, dash: [2, 2])
-        for frac in [CGFloat(0.0), CGFloat(0.5), CGFloat(1.0)] {
-            let y = plotRect.minY + plotRect.height * frac
-            var line = Path()
-            line.move(to: CGPoint(x: plotRect.minX, y: y))
-            line.addLine(to: CGPoint(x: plotRect.maxX, y: y))
-            ctx.stroke(line, with: .color(gridColor), style: style)
-        }
-    }
-
     static func timeAxisDescriptor(for points: [HistoryPoint]) -> AXNumericDataAxisDescriptor {
         let firstSec = Double(points.first?.timestamp ?? 0) / 1000.0
         let lastSec = Double(points.last?.timestamp ?? 0) / 1000.0
@@ -138,6 +126,54 @@ enum ChartCurve {
             } else {
                 return date.formatted(date: .omitted, time: .shortened)
             }
+        }
+    }
+}
+
+/// Layers a chart's series over horizontal guides at 0, 50 and 100%.
+///
+/// Built from `Shape`s because a `Canvas` starts SwiftUI's Metal renderer, which allocates
+/// and frees about 200 MB on every live update.
+private struct ChartPlot<Series: View>: View {
+    @ViewBuilder let series: Series
+
+    var body: some View {
+        ZStack {
+            ChartGrid()
+                .stroke(Color.secondary.opacity(0.22), style: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+            series
+        }
+        .padding(.vertical, 5)
+    }
+}
+
+private struct ChartGrid: Shape {
+    nonisolated func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for y in [rect.minY, rect.midY, rect.maxY] {
+            path.move(to: CGPoint(x: rect.minX, y: y))
+            path.addLine(to: CGPoint(x: rect.maxX, y: y))
+        }
+        return path
+    }
+}
+
+/// One history series as a smooth line, or as the area between that line and the baseline.
+private struct ChartSeries: Shape {
+    enum Form { case line, area }
+
+    let form: Form
+    let points: [HistoryPoint]
+    let maxY: Double
+    let value: @Sendable (HistoryPoint) -> Double
+
+    nonisolated func path(in rect: CGRect) -> Path {
+        let pts = ChartCurve.plotPoints(from: points, maxY: maxY, plotRect: rect, value: value)
+        guard pts.count >= 2 else { return Path() }
+        let line = ChartCurve.monotonePath(through: pts)
+        switch form {
+        case .line: return line
+        case .area: return ChartCurve.closedAreaPath(from: line, pts: pts, baselineY: rect.maxY)
         }
     }
 }
@@ -198,30 +234,15 @@ public struct MetricSparkline: View, AXChartDescriptorRepresentable {
 
     public var body: some View {
         HStack(spacing: 5) {
-            Canvas { ctx, size in
-                let plotRect = CGRect(x: 0, y: 5, width: size.width, height: max(1, size.height - 10))
-                ChartCurve.drawGrid(in: &ctx, plotRect: plotRect)
-
-                let pts = ChartCurve.plotPoints(from: points, maxY: maxY, plotRect: plotRect) {
-                    $0[keyPath: valueKeyPath]
-                }
-                guard pts.count >= 2 else { return }
-
-                let line = ChartCurve.monotonePath(through: pts)
-                let area = ChartCurve.closedAreaPath(from: line, pts: pts, baselineY: plotRect.maxY)
-                ctx.fill(
-                    area,
-                    with: .linearGradient(
-                        Gradient(colors: [tint.opacity(0.32), tint.opacity(0.03)]),
-                        startPoint: CGPoint(x: 0, y: plotRect.minY),
-                        endPoint: CGPoint(x: 0, y: plotRect.maxY)
-                    )
-                )
-                ctx.stroke(
-                    line,
-                    with: .color(tint),
-                    style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)
-                )
+            ChartPlot {
+                ChartSeries(form: .area, points: points, maxY: maxY) { $0[keyPath: valueKeyPath] }
+                    .fill(LinearGradient(
+                        colors: [tint.opacity(0.32), tint.opacity(0.03)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ))
+                ChartSeries(form: .line, points: points, maxY: maxY) { $0[keyPath: valueKeyPath] }
+                    .stroke(tint, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
             }
 
             VStack(alignment: .leading, spacing: 0) {
@@ -317,41 +338,15 @@ public struct DualThroughputChart: View, AXChartDescriptorRepresentable {
 
     public var body: some View {
         let ceiling = maxRate
+        let lineStyle = StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
         HStack(spacing: 5) {
-            Canvas { ctx, size in
-                let plotRect = CGRect(x: 0, y: 5, width: size.width, height: max(1, size.height - 10))
-                ChartCurve.drawGrid(in: &ctx, plotRect: plotRect)
-
-                let secondaryPts = ChartCurve.plotPoints(from: points, maxY: ceiling, plotRect: plotRect) {
-                    Double($0[keyPath: secondaryValue])
-                }
-                let primaryPts = ChartCurve.plotPoints(from: points, maxY: ceiling, plotRect: plotRect) {
-                    Double($0[keyPath: primaryValue])
-                }
-
-                if secondaryPts.count >= 2 {
-                    let secondaryLine = ChartCurve.monotonePath(through: secondaryPts)
-                    let secondaryArea = ChartCurve.closedAreaPath(
-                        from: secondaryLine,
-                        pts: secondaryPts,
-                        baselineY: plotRect.maxY
-                    )
-                    ctx.fill(secondaryArea, with: .color(secondaryColor.opacity(0.18)))
-                    ctx.stroke(
-                        secondaryLine,
-                        with: .color(secondaryColor),
-                        style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-                    )
-                }
-
-                if primaryPts.count >= 2 {
-                    let primaryLine = ChartCurve.monotonePath(through: primaryPts)
-                    ctx.stroke(
-                        primaryLine,
-                        with: .color(primaryColor),
-                        style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-                    )
-                }
+            ChartPlot {
+                ChartSeries(form: .area, points: points, maxY: ceiling) { Double($0[keyPath: secondaryValue]) }
+                    .fill(secondaryColor.opacity(0.18))
+                ChartSeries(form: .line, points: points, maxY: ceiling) { Double($0[keyPath: secondaryValue]) }
+                    .stroke(secondaryColor, style: lineStyle)
+                ChartSeries(form: .line, points: points, maxY: ceiling) { Double($0[keyPath: primaryValue]) }
+                    .stroke(primaryColor, style: lineStyle)
             }
 
             VStack(alignment: .leading, spacing: 0) {

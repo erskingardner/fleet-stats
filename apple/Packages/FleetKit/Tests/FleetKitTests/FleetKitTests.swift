@@ -588,7 +588,7 @@ private final class LoopbackServer: @unchecked Sendable {
     ).makeChartDescriptor()
     #expect(extremeDualDesc.series.count == 2)
 
-    // Both Canvas charts expose domain-accurate VoiceOver Audio Graph descriptors and adaptive time axes.
+    // Both charts expose domain-accurate VoiceOver Audio Graph descriptors and adaptive time axes.
     let spark = MetricSparkline(points: stepPoints, value: \.cpuPct, tint: .blue, title: "CPU Usage")
     let sparkDesc = spark.makeChartDescriptor()
     #expect(sparkDesc.title == "CPU Usage")
