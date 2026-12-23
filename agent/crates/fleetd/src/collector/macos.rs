@@ -1,4 +1,7 @@
-use crate::collector::{CollectionResult, PlatformCollector, resolve_uid, top_k_by};
+use crate::collector::{
+    CollectionResult, PlatformCollector, ProcessScan, ProcessTotals, TopProcesses, resolve_uid,
+    top_k_by,
+};
 use crate::model::{
     CoreKind, CoreUsage, CpuMetrics, DiskMetrics, DiskVolume, HostInfo, HostSnapshot,
     MemoryMetrics, NetworkInterface, NetworkMetrics, OsKind, PressureLevel, ProcessCpu,
@@ -292,12 +295,6 @@ const NETTOP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_UID_CACHE_ENTRIES: usize = 2048;
 const TOP_PROCESS_LIMIT: usize = 12;
 
-struct PrevProc {
-    cpu_ns: u64,
-    disk_read: u64,
-    disk_write: u64,
-}
-
 pub struct MacosCollector {
     hostname: String,
     os_version: String,
@@ -314,7 +311,9 @@ pub struct MacosCollector {
     prev_sample_at: Option<Instant>,
     prev_core_ticks: Vec<[u32; CPU_STATE_MAX]>,
     pids_buf: Vec<i32>,
-    prev_procs: HashMap<u32, PrevProc>,
+    prev_scan_at: Option<Instant>,
+    prev_procs: HashMap<u32, ProcessTotals>,
+    top_processes: TopProcesses,
     uid_cache: HashMap<u32, String>,
     prev_disk_io: HashMap<String, (u64, u64)>,
     prev_if_bytes: HashMap<String, (u64, u64)>,
@@ -373,7 +372,9 @@ impl MacosCollector {
             prev_sample_at: None,
             prev_core_ticks: Vec::new(),
             pids_buf: Vec::new(),
+            prev_scan_at: None,
             prev_procs: HashMap::new(),
+            top_processes: TopProcesses::default(),
             uid_cache: HashMap::new(),
             prev_disk_io: HashMap::new(),
             prev_if_bytes: HashMap::new(),
@@ -453,10 +454,7 @@ impl MacosCollector {
         (total_pct, user_pct, sys_pct, idle_pct, cores)
     }
 
-    fn collect_processes(
-        &mut self,
-        dt_secs: f64,
-    ) -> (Vec<ProcessCpu>, Vec<ProcessMemory>, Vec<ProcessDiskIo>) {
+    fn scan_processes(&mut self) {
         struct CpuCandidate {
             pid: u32,
             uid: u32,
@@ -479,8 +477,14 @@ impl MacosCollector {
             total_bps: u64,
         }
 
+        let now = Instant::now();
+        let dt_secs = self
+            .prev_scan_at
+            .replace(now)
+            .map_or(0.0, |prev| now.duration_since(prev).as_secs_f64());
+
         list_all_pids_into(&mut self.pids_buf);
-        let mut next_prev: HashMap<u32, PrevProc> = HashMap::with_capacity(self.pids_buf.len());
+        let mut next_prev = HashMap::with_capacity(self.pids_buf.len());
         if self.uid_cache.len() > MAX_UID_CACHE_ENTRIES {
             self.uid_cache.clear();
         }
@@ -557,11 +561,14 @@ impl MacosCollector {
                 / self.timebase.denom as u128) as u64;
 
             let pid_u32 = pid as u32;
-            if dt_secs > 0.05
-                && let Some(prev) = self.prev_procs.get(&pid_u32)
-            {
-                let d_cpu_ns = cpu_ns.saturating_sub(prev.cpu_ns);
-                let cpu_pct = (d_cpu_ns as f64 / (dt_secs * 1_000_000_000.0)) * 100.0;
+            let totals = ProcessTotals {
+                cpu_ns,
+                disk_read,
+                disk_write,
+            };
+            if dt_secs > 0.05 {
+                let (cpu_pct, read_bps, write_bps) =
+                    totals.rates_since(self.prev_procs.get(&pid_u32), dt_secs);
                 if cpu_pct >= 0.05 {
                     cpu_candidates.push(CpuCandidate {
                         pid: pid_u32,
@@ -572,10 +579,6 @@ impl MacosCollector {
                     });
                 }
 
-                let d_read = disk_read.saturating_sub(prev.disk_read);
-                let d_write = disk_write.saturating_sub(prev.disk_write);
-                let read_bps = (d_read as f64 / dt_secs) as u64;
-                let write_bps = (d_write as f64 / dt_secs) as u64;
                 let total_bps = read_bps.saturating_add(write_bps);
                 if total_bps > 0 {
                     disk_candidates.push(DiskCandidate {
@@ -598,14 +601,7 @@ impl MacosCollector {
                 });
             }
 
-            next_prev.insert(
-                pid_u32,
-                PrevProc {
-                    cpu_ns,
-                    disk_read,
-                    disk_write,
-                },
-            );
+            next_prev.insert(pid_u32, totals);
         }
 
         self.prev_procs = next_prev;
@@ -654,7 +650,7 @@ impl MacosCollector {
             })
             .collect();
 
-        (cpu_list, mem_list, disk_list)
+        self.top_processes = (cpu_list, mem_list, disk_list);
     }
 
     fn collect_memory(&self, top_processes: Vec<ProcessMemory>) -> MemoryMetrics {
@@ -1063,7 +1059,7 @@ impl PlatformCollector for MacosCollector {
         self.boot_id.clone()
     }
 
-    fn collect(&mut self, collect_net_procs: bool) -> CollectionResult {
+    fn collect(&mut self, scan: ProcessScan) -> CollectionResult {
         let now = Instant::now();
         let dt_secs = self
             .prev_sample_at
@@ -1073,10 +1069,13 @@ impl PlatformCollector for MacosCollector {
 
         let (total_pct, user_pct, system_pct, idle_pct, cores) = self.collect_cpu_cores();
         let load_avg = read_loadavg();
-        let (top_cpu, top_mem, top_disk) = self.collect_processes(dt_secs);
+        if scan != ProcessScan::Skip {
+            self.scan_processes();
+        }
+        let (top_cpu, top_mem, top_disk) = self.top_processes.clone();
         let memory = self.collect_memory(top_mem);
         let disks = self.collect_disks(dt_secs, top_disk);
-        let network = self.collect_network(dt_secs, collect_net_procs);
+        let network = self.collect_network(dt_secs, scan == ProcessScan::UsageAndTraffic);
 
         let uptime_secs = sysctl_boottime()
             .map(|bt| (Utc::now().timestamp() - bt).max(0) as u64)
@@ -1107,12 +1106,18 @@ impl PlatformCollector for MacosCollector {
             disks,
             network,
             active_alerts: Vec::new(),
+            processes_scanned: scan != ProcessScan::Skip,
         };
 
         CollectionResult {
             snapshot,
             oom_events: Vec::new(),
         }
+    }
+
+    fn top_processes_now(&mut self) -> TopProcesses {
+        self.scan_processes();
+        self.top_processes.clone()
     }
 }
 
@@ -1816,14 +1821,14 @@ mod tests {
         // Warm up one-time macOS/IOKit lazy host-port initialization before taking the baseline.
         {
             let mut warmup = MacosCollector::new();
-            let _ = warmup.collect(true);
+            let _ = warmup.collect(ProcessScan::UsageAndTraffic);
         }
         let refs_before = host_port_send_refs();
 
         {
             let mut collector = MacosCollector::new();
             for _ in 0..5 {
-                let _ = collector.collect(true);
+                let _ = collector.collect(ProcessScan::UsageAndTraffic);
             }
         }
 
@@ -1938,20 +1943,20 @@ brandnew.999,999999,999999,
     fn collect_without_net_procs_skips_nettop_and_clears_cached_state() {
         let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut col = MacosCollector::new();
-        let idle = col.collect(false);
+        let idle = col.collect(ProcessScan::Usage);
         assert!(idle.snapshot.network.top_processes.is_empty());
         assert!(
             col.last_nettop_attempt.is_none(),
-            "idle collect(false) should not invoke nettop"
+            "a scan without traffic should not invoke nettop"
         );
 
-        let _ = col.collect(true);
+        let _ = col.collect(ProcessScan::UsageAndTraffic);
         assert!(
             col.last_nettop_attempt.is_some(),
-            "active collect(true) should invoke nettop"
+            "a scan with traffic should invoke nettop"
         );
 
-        let idle_again = col.collect(false);
+        let idle_again = col.collect(ProcessScan::Usage);
         assert!(idle_again.snapshot.network.top_processes.is_empty());
         assert!(col.last_nettop_attempt.is_none());
         assert!(col.prev_nettop.is_empty());
@@ -1961,15 +1966,15 @@ brandnew.999,999999,999999,
     fn first_network_rates_arrive_on_the_second_tick() {
         let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut col = MacosCollector::new();
-        let _ = col.collect(true);
+        let _ = col.collect(ProcessScan::UsageAndTraffic);
         assert!(col.cached_nettop_top.is_none(), "one sample is only a baseline");
 
-        let _ = col.collect(true);
+        let _ = col.collect(ProcessScan::UsageAndTraffic);
         assert!(col.cached_nettop_top.is_some());
 
         // From then on nettop keeps its slower cadence.
         let last_attempt = col.last_nettop_attempt;
-        let _ = col.collect(true);
+        let _ = col.collect(ProcessScan::UsageAndTraffic);
         assert_eq!(col.last_nettop_attempt, last_attempt);
     }
 

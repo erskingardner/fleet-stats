@@ -7,6 +7,7 @@ mod storage;
 
 use alerts::AlertEngine;
 use clap::{Parser, Subcommand};
+use collector::{CollectionResult, PlatformCollector, ProcessScan};
 use config::{
     AgentConfig, bind_spec_uses_tailscale, default_config_path, is_tailscale_ip,
     resolve_bind_addresses,
@@ -146,9 +147,9 @@ async fn main() {
         },
         Commands::Snapshot => {
             let mut col = collector::create_collector();
-            let _ = col.collect(true);
+            let _ = col.collect(ProcessScan::UsageAndTraffic);
             std::thread::sleep(Duration::from_millis(500));
-            let res = col.collect(true);
+            let res = col.collect(ProcessScan::UsageAndTraffic);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&res.snapshot).unwrap_or_default()
@@ -220,7 +221,7 @@ async fn run_server(
     }
 
     // Prime initial counters so first published tick has valid deltas
-    let _ = platform_collector.collect(false);
+    let _ = platform_collector.collect(ProcessScan::Usage);
 
     let (tx, _) = broadcast::channel::<BroadcastEvent>(64);
     let bind_spec = cfg.bind.clone();
@@ -255,7 +256,8 @@ async fn run_server(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let collector = Arc::new(std::sync::Mutex::new(platform_collector));
 
-        loop {
+        // Tick 0 was the priming sample above.
+        for tick in 1..=u64::MAX {
             ticker.tick().await;
             let collect_net_procs = should_collect_net_procs(
                 sampler_state.tx.receiver_count() > 0,
@@ -263,30 +265,23 @@ async fn run_server(
                 sampler_state.monotonic_ms(),
                 interval_secs,
             );
+            let instant_cpu_alert =
+                sampler_state.alert_engine.lock().await.config().cpu_duration_secs == 0;
+            let scan =
+                process_scan_for_tick(tick, interval_secs, collect_net_procs, instant_cpu_alert);
 
+            let state = sampler_state.clone();
             let col_clone = collector.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let mut guard = col_clone.lock().unwrap();
-                guard.collect(collect_net_procs)
+                take_sample(&state, guard.as_mut(), scan)
             })
             .await;
 
-            let Ok(mut collected) = result else {
+            let Ok((snapshot, new_events)) = result else {
                 continue;
             };
-
-            let (active_alerts, new_events) = {
-                let mut engine = sampler_state.alert_engine.lock().await;
-                engine.evaluate(
-                    &collected.snapshot,
-                    &collected.oom_events,
-                    &sampler_state.storage,
-                )
-            };
-            collected.snapshot.active_alerts = active_alerts;
-
-            let snapshot = Arc::new(collected.snapshot);
-            publish_snapshot(&sampler_state, snapshot, new_events).await;
+            publish_snapshot(&sampler_state, Arc::new(snapshot), new_events).await;
         }
     });
 
@@ -534,6 +529,47 @@ fn should_collect_net_procs(
     now_mono_ms.saturating_sub(last_req_ms) < window_ms
 }
 
+/// Scanning every process is most of what a sample costs. While nobody watches and nothing is high,
+/// the lists only feed the last known stats, which can be this old. History only stores names that
+/// belong to the sample itself.
+const IDLE_SCAN_SECS: u64 = 10;
+
+/// `instant_cpu_alert`: a CPU alert without a waiting time names the busiest process of a single
+/// sample, so it needs process rates over just that sample.
+fn process_scan_for_tick(
+    tick: u64,
+    interval_secs: u64,
+    collect_net_procs: bool,
+    instant_cpu_alert: bool,
+) -> ProcessScan {
+    if collect_net_procs {
+        ProcessScan::UsageAndTraffic
+    } else if instant_cpu_alert || tick.is_multiple_of((IDLE_SCAN_SECS / interval_secs).max(1)) {
+        ProcessScan::Usage
+    } else {
+        ProcessScan::Skip
+    }
+}
+
+/// Takes a sample and runs the alert rules on it. Alerts and crash reports name the top process of a
+/// sample with high CPU or memory, so such a sample gets a process scan even if `scan` is `Skip`.
+fn take_sample(
+    state: &AppState,
+    collector: &mut dyn PlatformCollector,
+    scan: ProcessScan,
+) -> (model::HostSnapshot, Vec<model::FleetEvent>) {
+    let CollectionResult { mut snapshot, oom_events } = collector.collect(scan);
+    let mut engine = state.alert_engine.blocking_lock();
+    if scan == ProcessScan::Skip && engine.exceeds_cpu_or_memory_threshold(&snapshot) {
+        (snapshot.cpu.top_processes, snapshot.memory.top_processes, snapshot.disks.top_processes) =
+            collector.top_processes_now();
+        snapshot.processes_scanned = true;
+    }
+    let (active_alerts, new_events) = engine.evaluate(&snapshot, &oom_events, &state.storage);
+    snapshot.active_alerts = active_alerts;
+    (snapshot, new_events)
+}
+
 /// Persists a snapshot, updates `latest_snapshot`, and then broadcasts to SSE subscribers so
 /// any client receiving a broadcast or connecting concurrently sees consistent ordering.
 async fn publish_snapshot(
@@ -590,6 +626,8 @@ async fn publish_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use collector::TopProcesses;
+    use model::AlertConfig;
 
     fn test_state() -> (Arc<AppState>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
@@ -671,6 +709,7 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
+            processes_scanned: true,
         }
     }
 
@@ -690,6 +729,103 @@ mod tests {
         // Large sampler interval (20s) scales window to 6 * 20s = 120s so baselines form.
         assert!(should_collect_net_procs(false, req_at_10s, 125_000, 20));
         assert!(!should_collect_net_procs(false, req_at_10s, 130_000, 20));
+    }
+
+    #[test]
+    fn idle_hosts_scan_processes_every_ten_seconds() {
+        let scans = |interval_secs, collect_net_procs, instant_cpu_alert| {
+            (0..6)
+                .map(|tick| {
+                    process_scan_for_tick(tick, interval_secs, collect_net_procs, instant_cpu_alert)
+                })
+                .collect::<Vec<_>>()
+        };
+        use ProcessScan::{Skip, Usage, UsageAndTraffic};
+        assert_eq!(scans(2, false, false), [Usage, Skip, Skip, Skip, Skip, Usage]);
+        // A slower sampler scans on every sample.
+        assert_eq!(scans(15, false, false), [Usage; 6]);
+        // An instant CPU alert needs rates over a single sample, and a viewer sees live lists.
+        assert_eq!(scans(2, false, true), [Usage; 6]);
+        assert_eq!(scans(2, true, false), [UsageAndTraffic; 6]);
+    }
+
+    /// Returns the given sample. Its top process is no longer the one that the last scan found.
+    struct FakeCollector(model::HostSnapshot);
+
+    impl FakeCollector {
+        fn top_process(name: &str) -> TopProcesses {
+            let (pid, name, user) = (1, name.to_string(), String::new());
+            let cpu = model::ProcessCpu {
+                pid,
+                name: name.clone(),
+                user: user.clone(),
+                cpu_pct: 900.0,
+                memory_bytes: 1_000,
+            };
+            let memory = model::ProcessMemory {
+                pid,
+                name,
+                user,
+                memory_bytes: 1_000,
+                oom_score: None,
+            };
+            (vec![cpu], vec![memory], vec![])
+        }
+    }
+
+    impl PlatformCollector for FakeCollector {
+        fn boot_id(&self) -> String {
+            String::new()
+        }
+
+        fn collect(&mut self, scan: ProcessScan) -> CollectionResult {
+            let mut snapshot = self.0.clone();
+            (snapshot.cpu.top_processes, snapshot.memory.top_processes, _) = Self::top_process("old");
+            snapshot.processes_scanned = scan != ProcessScan::Skip;
+            CollectionResult { snapshot, oom_events: vec![] }
+        }
+
+        fn top_processes_now(&mut self) -> TopProcesses {
+            Self::top_process("new")
+        }
+    }
+
+    #[test]
+    fn alerts_and_crash_reports_name_the_top_process_of_the_first_high_sample() {
+        use model::PressureLevel::{Critical, Normal};
+        for (cpu_pct, mem_pct, pressure_level, high) in [
+            (50.0, 50.0, Normal, false),
+            (95.0, 50.0, Normal, true),
+            (50.0, 96.0, Normal, true),
+            (50.0, 50.0, Critical, true),
+        ] {
+            let (state, dir) = test_state();
+            let mut sample = test_snapshot(1_700_000_000_000);
+            sample.cpu.total_pct = cpu_pct;
+            sample.memory.used_pct = mem_pct;
+            sample.memory.pressure_level = pressure_level;
+            // Alerts without a waiting time. The sampler decided to skip the scan before this setting
+            // arrived.
+            state.alert_engine.blocking_lock().update_config(AlertConfig {
+                cpu_duration_secs: 0,
+                mem_duration_secs: 0,
+                ..Default::default()
+            });
+            let (snapshot, events) =
+                take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
+            let alerts: Vec<_> = events.into_iter().filter_map(|e| e.process_name).collect();
+            assert_eq!(alerts.len(), usize::from(high));
+            assert!(alerts.iter().all(|name| name.starts_with("new")), "{alerts:?}");
+
+            // The machine dies before the next sample.
+            state.storage.check_boot_and_record_startup("boot-1", 0).unwrap();
+            state.storage.record_snapshot(&snapshot).unwrap();
+            let reboot = state.storage.check_boot_and_record_startup("boot-2", 1_700_000_060_000);
+            let detail = reboot.unwrap().unwrap().detail;
+            let named = if high { "% (top process: new)" } else { "%" };
+            assert!(detail.ends_with(named), "{detail}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

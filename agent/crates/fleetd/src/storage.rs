@@ -152,25 +152,35 @@ impl Storage {
                 // last samples can be newer than last_seen by up to a heartbeat.
                 let detail = if let Some(seen) = prev_seen {
                     let window_start = seen - 300_000;
-                    let pre_crash: Option<(f64, Option<String>)> = conn
+                    let peak: Option<(f64, i64)> = conn
                         .query_row(
-                            "SELECT MAX(mem_used_pct), top_mem_proc FROM samples_raw WHERE ts BETWEEN ?1 AND ?2 ORDER BY mem_used_pct DESC LIMIT 1",
+                            "SELECT mem_used_pct, ts FROM samples_raw WHERE ts BETWEEN ?1 AND ?2 ORDER BY mem_used_pct DESC LIMIT 1",
                             params![window_start, seen + HEARTBEAT_MS],
-                            |r| Ok((r.get::<_, Option<f64>>(0)?.unwrap_or(0.0), r.get(1)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .ok();
-                    if let Some((peak_mem, top_proc)) = pre_crash {
-                        if peak_mem > 0.0 {
-                            format!(
-                                "System rebooted unexpectedly (previous boot ended cleanly=false). Peak RAM before crash: {:.1}%{}",
-                                peak_mem,
-                                top_proc
-                                    .map(|p| format!(" (top process: {p})"))
-                                    .unwrap_or_default()
+                    if let Some((peak_mem, peak_ts)) = peak {
+                        // The sample at the peak may not have looked at the processes. Name the
+                        // top process of the last one that did, and say how much earlier it was.
+                        let top_proc = conn
+                            .query_row(
+                                "SELECT top_mem_proc, ?2 - ts FROM samples_raw WHERE ts BETWEEN ?1 AND ?2 AND top_mem_proc IS NOT NULL ORDER BY ts DESC LIMIT 1",
+                                params![window_start, peak_ts],
+                                |r| {
+                                    let (name, age_ms): (String, i64) = (r.get(0)?, r.get(1)?);
+                                    Ok(match age_ms {
+                                        0 => format!(" (top process: {name})"),
+                                        _ => format!(
+                                            " (top process {:.0} s earlier: {name})",
+                                            age_ms as f64 / 1000.0
+                                        ),
+                                    })
+                                },
                             )
-                        } else {
-                            "System rebooted unexpectedly since last fleetd heartbeat.".to_string()
-                        }
+                            .unwrap_or_default();
+                        format!(
+                            "System rebooted unexpectedly (previous boot ended cleanly=false). Peak RAM before crash: {peak_mem:.1}%{top_proc}"
+                        )
                     } else {
                         "System rebooted unexpectedly since last fleetd heartbeat.".to_string()
                     }
@@ -253,7 +263,8 @@ impl Storage {
                 .map_err(|e| format!("failed inserting raw sample: {e}"))?;
             }
 
-            // Update 1-minute rollup bucket incrementally
+            // Update 1-minute rollup bucket incrementally. A sample that did not look at the
+            // processes has no names, so the bucket keeps the ones it has.
             if should_rollup {
                 let mut stmt = tx
                     .prepare_cached(
@@ -275,8 +286,8 @@ impl Storage {
                             disk_write_bps = ((disk_write_bps * sample_count) + excluded.disk_write_bps) / (sample_count + 1),
                             net_up_bps = ((net_up_bps * sample_count) + excluded.net_up_bps) / (sample_count + 1),
                             net_down_bps = ((net_down_bps * sample_count) + excluded.net_down_bps) / (sample_count + 1),
-                            top_cpu_proc = CASE WHEN excluded.cpu_max >= cpu_max THEN excluded.top_cpu_proc ELSE top_cpu_proc END,
-                            top_mem_proc = CASE WHEN excluded.mem_max >= mem_max THEN excluded.top_mem_proc ELSE top_mem_proc END,
+                            top_cpu_proc = COALESCE(CASE WHEN excluded.cpu_max >= cpu_max THEN excluded.top_cpu_proc END, top_cpu_proc, excluded.top_cpu_proc),
+                            top_mem_proc = COALESCE(CASE WHEN excluded.mem_max >= mem_max THEN excluded.top_mem_proc END, top_mem_proc, excluded.top_mem_proc),
                             sample_count = sample_count + 1",
                     )
                     .map_err(|e| format!("failed preparing 1m rollup upsert: {e}"))?;
@@ -628,6 +639,7 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
+            processes_scanned: true,
         }
     }
 
@@ -657,6 +669,51 @@ mod tests {
             reboot_ev.detail.contains("98.2% (top process: leaky-worker)"),
             "{}",
             reboot_ev.detail
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_names_only_count_for_the_moment_they_were_looked_up() {
+        let dir = std::env::temp_dir().join(format!("fleetd-test-{}", uuid::Uuid::new_v4()));
+        let st = Storage::open(&dir.join("test.db"), 2, 7).expect("open db");
+
+        let t0 = 28_333_334 * 60_000_i64; // start of a minute
+        st.check_boot_and_record_startup("boot-1", t0).unwrap();
+        // The samples that did not look at the processes repeat the last list.
+        for (offset_ms, pct, top, scanned) in [
+            (0, 40.0, "first", true),
+            (2_000, 50.0, "before", true),
+            (8_000, 80.0, "before", false), // the peak
+            (12_000, 60.0, "after", true),
+            (60_000, 50.0, "after", false), // next minute
+            (62_000, 40.0, "last", true),
+        ] {
+            let mut snap = sample_snapshot(t0 + offset_ms, pct, pct);
+            snap.cpu.top_processes[0].name = top.into();
+            snap.memory.top_processes[0].name = top.into();
+            snap.processes_scanned = scanned;
+            st.record_snapshot(&snap).unwrap();
+        }
+
+        let names = |window| {
+            let points = st.query_history(window, t0 + 64_000).unwrap().points;
+            points.into_iter().map(|p| (p.top_cpu_proc, p.top_mem_proc)).collect::<Vec<_>>()
+        };
+        let both = |name: &str| (Some(name.to_string()), Some(name.to_string()));
+        let none = (None, None);
+        assert_eq!(
+            names("1h"),
+            [both("first"), both("before"), none.clone(), both("after"), none, both("last")]
+        );
+        assert_eq!(names("6h"), [both("before"), both("last")], "one name per minute");
+
+        let reboot = st.check_boot_and_record_startup("boot-2", t0 + 90_000).unwrap().unwrap();
+        assert!(
+            reboot.detail.ends_with("80.0% (top process 6 s earlier: before)"),
+            "{}",
+            reboot.detail
         );
 
         let _ = std::fs::remove_dir_all(&dir);

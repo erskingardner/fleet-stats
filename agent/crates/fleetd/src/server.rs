@@ -698,6 +698,7 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
+            processes_scanned: true,
         };
         let summary = BroadcastEvent::from_message(&StreamMessage::Summary {
             data: (&snap).into(),
