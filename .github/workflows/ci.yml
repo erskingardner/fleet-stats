@@ -1,0 +1,54 @@
+name: CI
+
+on: pull_request
+
+permissions:
+  contents: read
+
+# A new push makes the previous run pointless, and GitHub's Macs are scarce.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check scripts
+        run: shellcheck scripts/*.sh
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      # Built like the Linux agent in a release: static, with musl.
+      - name: Test fleetd
+        working-directory: agent
+        run: cargo test --locked --target x86_64-unknown-linux-musl
+
+  macos:
+    name: macOS
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test fleetd
+        working-directory: agent
+        run: cargo test --locked
+
+      - name: Test FleetKit
+        run: swift test --package-path apple/Packages/FleetKit
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      # The release runs the same script, so a broken build shows up here and not after tagging.
+      - name: Build fleetd & FleetStats.dmg
+        run: ./scripts/build-dmg.sh
