@@ -252,6 +252,17 @@ public struct HistoryPoint: Codable, Sendable, Identifiable {
     }
 }
 
+extension HistoryPoint {
+    /// Whether this sample should replace `shown` in the menu bar. macOS spends about 12 ms of CPU on every
+    /// change to a menu bar item, however small. So the menu bar follows about every 5 seconds, or at once
+    /// when CPU jumps.
+    public func isDueInMenuBar(after shown: HistoryPoint) -> Bool {
+        // Samples can come a little early. The age is negative after the host's clock was set back.
+        let ageMs = timestamp &- shown.timestamp
+        return !(0..<4_500).contains(ageMs) || abs(cpuPct - shown.cpuPct) >= 15
+    }
+}
+
 /// The part of a snapshot the app needs while nobody has this host's details open.
 public struct HostSummary: Codable, Sendable {
     public let point: HistoryPoint
