@@ -24,6 +24,10 @@ use storage::Storage;
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
 use tracing::{error, info, warn};
 
+/// How long a sample may wait in memory. Saving fifteen at once writes about as many database pages as
+/// saving one.
+const HISTORY_SAVE_PERIOD: Duration = Duration::from_secs(30);
+
 #[derive(Parser)]
 #[command(
     name = "fleetd",
@@ -284,6 +288,7 @@ async fn run_server(
             publish_snapshot(&sampler_state, Arc::new(snapshot), new_events).await;
         }
     });
+    tokio::spawn(save_history_every(HISTORY_SAVE_PERIOD, storage.clone()));
 
     let mut listeners = ListenerManager::new(state.clone(), tailscale_only, auth_mode);
     listeners.reconcile(&initial_addrs).await;
@@ -314,10 +319,29 @@ async fn run_server(
         shutdown_signal(parent_pid).await;
     }
 
-    listeners.shutdown_all().await;
-    storage.mark_clean_shutdown();
+    shut_down(listeners, &storage).await;
     info!("fleetd shut down cleanly");
     Ok(())
+}
+
+/// Has its own timer, because the next sample can be late or never come.
+async fn save_history_every(period: Duration, storage: Arc<Storage>) {
+    let mut ticker = tokio::time::interval(period);
+    loop {
+        ticker.tick().await;
+        let storage = storage.clone();
+        let saved = tokio::task::spawn_blocking(move || storage.save_samples()).await;
+        if let Ok(Err(e)) = saved {
+            warn!(error = %e, "failed saving history samples");
+        }
+    }
+}
+
+/// Saves before it closes the listeners. Open streams delay that by 300 ms, but the app kills the agent
+/// 250 ms after asking it to stop.
+async fn shut_down(listeners: ListenerManager, storage: &Storage) {
+    storage.mark_clean_shutdown();
+    listeners.shutdown_all().await;
 }
 
 async fn run_reconcile_loop<F, S>(
@@ -551,8 +575,9 @@ fn process_scan_for_tick(
     }
 }
 
-/// Takes a sample and runs the alert rules on it. Alerts and crash reports name the top process of a
-/// sample with high CPU or memory, so such a sample gets a process scan even if `scan` is `Skip`.
+/// Takes a sample, runs the alert rules on it and adds it to the history. Alerts and crash reports name
+/// the top process of a sample with high CPU or memory, so such a sample gets a process scan even if
+/// `scan` is `Skip`.
 fn take_sample(
     state: &AppState,
     collector: &mut dyn PlatformCollector,
@@ -560,31 +585,30 @@ fn take_sample(
 ) -> (model::HostSnapshot, Vec<model::FleetEvent>) {
     let CollectionResult { mut snapshot, oom_events } = collector.collect(scan);
     let mut engine = state.alert_engine.blocking_lock();
-    if scan == ProcessScan::Skip && engine.exceeds_cpu_or_memory_threshold(&snapshot) {
+    let high = engine.exceeds_cpu_or_memory_threshold(&snapshot);
+    if scan == ProcessScan::Skip && high {
         (snapshot.cpu.top_processes, snapshot.memory.top_processes, snapshot.disks.top_processes) =
             collector.top_processes_now();
         snapshot.processes_scanned = true;
     }
     let (active_alerts, new_events) = engine.evaluate(&snapshot, &oom_events, &state.storage);
+    drop(engine);
     snapshot.active_alerts = active_alerts;
+    // While something is wrong, any sample can be the last one before a crash.
+    let save_now = high || !snapshot.active_alerts.is_empty();
+    if let Err(e) = state.storage.record_snapshot(&snapshot, save_now) {
+        warn!(error = %e, "failed persisting telemetry snapshot");
+    }
     (snapshot, new_events)
 }
 
-/// Persists a snapshot, updates `latest_snapshot`, and then broadcasts to SSE subscribers so
-/// any client receiving a broadcast or connecting concurrently sees consistent ordering.
+/// Updates `latest_snapshot`, and then broadcasts to SSE subscribers so any client receiving a
+/// broadcast or connecting concurrently sees consistent ordering.
 async fn publish_snapshot(
     state: &Arc<AppState>,
     snapshot: Arc<model::HostSnapshot>,
     new_events: Vec<model::FleetEvent>,
 ) {
-    let storage = state.storage.clone();
-    let persist_snap = Arc::clone(&snapshot);
-    match tokio::task::spawn_blocking(move || storage.record_snapshot(&persist_snap)).await {
-        Ok(Err(e)) => warn!(error = %e, "failed persisting telemetry snapshot"),
-        Err(e) => warn!(error = %e, "snapshot persistence task failed"),
-        Ok(Ok(())) => {}
-    }
-
     let previous = state
         .latest_snapshot
         .write()
@@ -811,21 +835,113 @@ mod tests {
                 mem_duration_secs: 0,
                 ..Default::default()
             });
-            let (snapshot, events) =
-                take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
+            state.storage.check_boot_and_record_startup("boot-1", 0).unwrap();
+            let (_, events) = take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
             let alerts: Vec<_> = events.into_iter().filter_map(|e| e.process_name).collect();
             assert_eq!(alerts.len(), usize::from(high));
             assert!(alerts.iter().all(|name| name.starts_with("new")), "{alerts:?}");
 
             // The machine dies before the next sample.
-            state.storage.check_boot_and_record_startup("boot-1", 0).unwrap();
-            state.storage.record_snapshot(&snapshot).unwrap();
+            state.storage.save_samples().unwrap();
             let reboot = state.storage.check_boot_and_record_startup("boot-2", 1_700_000_060_000);
             let detail = reboot.unwrap().unwrap().detail;
             let named = if high { "% (top process: new)" } else { "%" };
             assert!(detail.ends_with(named), "{detail}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn samples_are_saved_at_once_while_something_is_wrong() {
+        let now = 1_700_000_000_000;
+        for (mem_used_pct, disk_used_pct, alerts, saved) in [
+            (50.0, 50.0, 0, 0),
+            (96.0, 50.0, 0, 1), // its alert only fires after a minute
+            (50.0, 99.0, 1, 1),
+        ] {
+            let (state, dir) = test_state();
+            let mut sample = test_snapshot(now);
+            sample.memory.used_pct = mem_used_pct;
+            sample.disks.volumes.push(model::DiskVolume {
+                id: "disk1".into(),
+                name: "Data".into(),
+                mount_point: "/data".into(),
+                filesystem: "ext4".into(),
+                is_external: false,
+                is_primary: false,
+                total_bytes: 1_000,
+                used_bytes: 0,
+                free_bytes: 0,
+                used_pct: disk_used_pct,
+                read_bps: 0,
+                write_bps: 0,
+            });
+            let (snapshot, _) = take_sample(&state, &mut FakeCollector(sample), ProcessScan::Skip);
+            assert_eq!(snapshot.active_alerts.len(), alerts);
+
+            // Only sees what a crash would leave behind.
+            let disk = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
+            let points = disk.query_history("15m", now).unwrap().points;
+            assert_eq!(points.len(), saved, "memory {mem_used_pct}%, disk {disk_used_pct}%");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_samples_are_saved_even_if_no_other_follows() {
+        let (state, dir) = test_state();
+        let now = 1_700_000_000_000;
+        let saver = tokio::spawn(save_history_every(Duration::from_millis(5), state.storage.clone()));
+
+        // Only sees what a crash would leave behind.
+        let disk = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (timestamp, saved) in [(now, 1), (now + 2_000, 2)] {
+                state.storage.record_snapshot(&test_snapshot(timestamp), false).unwrap();
+                while disk.query_history("15m", now).unwrap().points.len() < saved {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .expect("both samples should be saved");
+        saver.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stopping_saves_everything_before_the_app_kills_the_agent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (state, dir) = test_state();
+        let now = 1_700_000_000_000;
+        state.storage.check_boot_and_record_startup("boot-1", now).unwrap();
+        state.storage.record_snapshot(&test_snapshot(now), false).unwrap();
+
+        // Another computer is watching this one.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = port.local_addr().unwrap().to_string();
+        drop(port);
+        let mut listeners = ListenerManager::new(state.clone(), false, "tailscale-trust");
+        listeners.reconcile(std::slice::from_ref(&addr)).await;
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let request = format!("GET /v1/stream HTTP/1.1\r\nHost: {addr}\r\nX-FleetStats: 1\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut status = [0; 15];
+        stream.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200 OK");
+
+        let killed_after = Duration::from_millis(250);
+        let _ = tokio::time::timeout(killed_after, shut_down(listeners, &state.storage)).await;
+
+        let next_start = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
+        let saved = || next_start.query_history("15m", now).unwrap().points.len();
+        assert_eq!(saved(), 1);
+        // The sampler goes on until the kill.
+        state.storage.record_snapshot(&test_snapshot(now + 2_000), false).unwrap();
+        assert_eq!(saved(), 2);
+        let reboot = next_start.check_boot_and_record_startup("boot-2", now + 60_000).unwrap();
+        assert!(reboot.is_none(), "a normal reboot is not unexpected");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

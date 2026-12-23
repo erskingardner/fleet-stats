@@ -4,12 +4,16 @@ use crate::model::{
 use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::warn;
 
 /// How often `last_seen_ms` is saved.
 const HEARTBEAT_MS: i64 = 60_000;
 
 pub struct Storage {
     conn: Mutex<Connection>,
+    unsaved: Mutex<Vec<HistoryPoint>>,
+    stopping: AtomicBool,
     raw_retention_ms: i64,
     rollup_retention_ms: i64,
     last_rollup_bucket: Mutex<i64>,
@@ -94,6 +98,8 @@ impl Storage {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            unsaved: Mutex::new(Vec::new()),
+            stopping: AtomicBool::new(false),
             raw_retention_ms: (raw_retention_hours.max(1) as i64) * 3_600_000,
             rollup_retention_ms: (rollup_retention_days.max(1) as i64) * 86_400_000,
             last_rollup_bucket: Mutex::new(0),
@@ -207,7 +213,13 @@ impl Storage {
         Ok(None)
     }
 
+    /// The sampler goes on until the process ends, so from now on no sample waits in memory.
     pub fn mark_clean_shutdown(&self) {
+        // Set first, so that a sample which just misses this save is saved on its own.
+        self.stopping.store(true, Ordering::Relaxed);
+        if let Err(e) = self.save_samples() {
+            warn!(error = %e, "failed saving the last samples");
+        }
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('clean_shutdown', '1')",
@@ -216,27 +228,31 @@ impl Storage {
         }
     }
 
-    pub fn record_snapshot(&self, snap: &HostSnapshot) -> Result<(), String> {
-        let HistoryPoint {
-            swap_used_pct: swap_pct,
-            top_cpu_proc: top_cpu,
-            top_mem_proc: top_mem,
-            ..
-        } = snap.into();
+    /// Adds a sample to the history. Unless `save_now` or the agent is stopping, it stays in memory until
+    /// the next `save_samples`.
+    pub fn record_snapshot(&self, snap: &HostSnapshot, save_now: bool) -> Result<(), String> {
+        self.unsaved.lock().map_err(|e| e.to_string())?.push(snap.into());
+        if save_now || self.stopping.load(Ordering::Relaxed) { self.save_samples() } else { Ok(()) }
+    }
 
-        {
+    /// Saves the samples that are still only in memory.
+    pub fn save_samples(&self) -> Result<(), String> {
+        // Locked until they are in the database, so that a query cannot miss them in between.
+        let mut unsaved = self.unsaved.lock().map_err(|e| e.to_string())?;
+        let samples = std::mem::take(&mut *unsaved);
+
+        if let Some(latest) = samples.last() {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut last_bucket = self.last_rollup_bucket.lock().map_err(|e| e.to_string())?;
             let mut last_prune = self.last_prune_ms.lock().map_err(|e| e.to_string())?;
-            let bucket_ts = (snap.timestamp / 60_000) * 60_000;
-            let should_rollup = bucket_ts >= *last_bucket;
-            let should_prune = snap.timestamp - *last_prune >= HEARTBEAT_MS;
+            let mut newest_bucket = *last_bucket;
+            let should_prune = latest.timestamp - *last_prune >= HEARTBEAT_MS;
 
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("failed starting snapshot tx: {e}"))?;
 
-            {
+            for sample in &samples {
                 let mut stmt = tx
                     .prepare_cached(
                         "INSERT OR REPLACE INTO samples_raw (
@@ -247,25 +263,28 @@ impl Storage {
                     )
                     .map_err(|e| format!("failed preparing raw sample insert: {e}"))?;
                 stmt.execute(params![
-                    snap.timestamp,
-                    snap.cpu.total_pct,
-                    snap.memory.used_pct,
-                    snap.memory.pressure_pct,
-                    swap_pct,
-                    snap.disks.primary_used_pct,
-                    snap.disks.total_read_bps as i64,
-                    snap.disks.total_write_bps as i64,
-                    snap.network.upload_bps as i64,
-                    snap.network.download_bps as i64,
-                    top_cpu,
-                    top_mem,
+                    sample.timestamp,
+                    sample.cpu_pct,
+                    sample.mem_used_pct,
+                    sample.mem_pressure_pct,
+                    sample.swap_used_pct,
+                    sample.disk_primary_pct,
+                    sample.disk_read_bps as i64,
+                    sample.disk_write_bps as i64,
+                    sample.net_up_bps as i64,
+                    sample.net_down_bps as i64,
+                    sample.top_cpu_proc,
+                    sample.top_mem_proc,
                 ])
                 .map_err(|e| format!("failed inserting raw sample: {e}"))?;
-            }
 
-            // Update 1-minute rollup bucket incrementally. A sample that did not look at the
-            // processes has no names, so the bucket keeps the ones it has.
-            if should_rollup {
+                // Update 1-minute rollup bucket incrementally. A sample that did not look at the
+                // processes has no names, so the bucket keeps the ones it has.
+                let bucket_ts = (sample.timestamp / 60_000) * 60_000;
+                if bucket_ts < newest_bucket {
+                    continue;
+                }
+                newest_bucket = bucket_ts;
                 let mut stmt = tx
                     .prepare_cached(
                         "INSERT INTO samples_1m (
@@ -293,30 +312,30 @@ impl Storage {
                     .map_err(|e| format!("failed preparing 1m rollup upsert: {e}"))?;
                 stmt.execute(params![
                     bucket_ts,
-                    snap.cpu.total_pct,
-                    snap.memory.used_pct,
-                    snap.memory.pressure_pct,
-                    swap_pct,
-                    snap.disks.primary_used_pct,
-                    snap.disks.total_read_bps as i64,
-                    snap.disks.total_write_bps as i64,
-                    snap.network.upload_bps as i64,
-                    snap.network.download_bps as i64,
-                    top_cpu,
-                    top_mem,
+                    sample.cpu_pct,
+                    sample.mem_used_pct,
+                    sample.mem_pressure_pct,
+                    sample.swap_used_pct,
+                    sample.disk_primary_pct,
+                    sample.disk_read_bps as i64,
+                    sample.disk_write_bps as i64,
+                    sample.net_up_bps as i64,
+                    sample.net_down_bps as i64,
+                    sample.top_cpu_proc,
+                    sample.top_mem_proc,
                 ])
                 .map_err(|e| format!("failed upserting 1m rollup: {e}"))?;
             }
 
             // Periodic heartbeat + retention prune (every 60s)
             if should_prune {
-                let raw_cutoff = snap.timestamp - self.raw_retention_ms;
-                let rollup_cutoff = snap.timestamp - self.rollup_retention_ms;
+                let raw_cutoff = latest.timestamp - self.raw_retention_ms;
+                let rollup_cutoff = latest.timestamp - self.rollup_retention_ms;
                 let _ = tx
                     .prepare_cached(
                         "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_seen_ms', ?1)",
                     )
-                    .and_then(|mut s| s.execute(params![snap.timestamp.to_string()]));
+                    .and_then(|mut s| s.execute(params![latest.timestamp.to_string()]));
                 let _ = tx
                     .prepare_cached("DELETE FROM samples_raw WHERE ts < ?1")
                     .and_then(|mut s| s.execute(params![raw_cutoff]));
@@ -331,11 +350,9 @@ impl Storage {
             tx.commit()
                 .map_err(|e| format!("failed committing snapshot tx: {e}"))?;
 
-            if should_rollup {
-                *last_bucket = bucket_ts;
-            }
+            *last_bucket = newest_bucket;
             if should_prune {
-                *last_prune = snap.timestamp;
+                *last_prune = latest.timestamp;
             }
         }
 
@@ -407,6 +424,9 @@ impl Storage {
             _ => (3_600_000_i64, true, 10),
         };
         let since = now_ms - duration_ms;
+        if let Err(e) = self.save_samples() {
+            warn!(error = %e, "failed saving the latest samples");
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
 
         let mut raw_points: Vec<HistoryPoint> = if use_raw {
@@ -651,8 +671,8 @@ mod tests {
 
         let t0 = 1_700_000_000_000_i64;
         assert!(st.check_boot_and_record_startup("boot-1", t0).unwrap().is_none());
-        st.record_snapshot(&sample_snapshot(t0 + 2_000, 40.0, 96.5)).unwrap();
-        st.record_snapshot(&sample_snapshot(t0 + 4_000, 50.0, 98.2)).unwrap();
+        st.record_snapshot(&sample_snapshot(t0 + 2_000, 40.0, 96.5), true).unwrap();
+        st.record_snapshot(&sample_snapshot(t0 + 4_000, 50.0, 98.2), true).unwrap();
 
         let hist = st.query_history("1h", t0 + 5_000).unwrap();
         assert_eq!(hist.points.len(), 2);
@@ -670,6 +690,40 @@ mod tests {
             "{}",
             reboot_ev.detail
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn samples_are_saved_in_batches_unless_they_must_not_wait() {
+        let dir = std::env::temp_dir().join(format!("fleetd-test-{}", uuid::Uuid::new_v4()));
+        let db = dir.join("test.db");
+        let st = Storage::open(&db, 2, 7).expect("open db");
+        // Another connection only sees what a crash would leave behind.
+        let disk = Connection::open(&db).unwrap();
+        let saved = || -> i64 {
+            disk.query_row("SELECT COUNT(*) FROM samples_raw", [], |r| r.get(0)).unwrap()
+        };
+
+        let t0 = 28_333_334 * 60_000_i64; // start of a minute
+        for (offset_ms, cpu, save_now, expected) in [
+            (0, 10.0, false, 0),
+            (2_000, 20.0, false, 0),
+            (4_000, 30.0, true, 3), // memory is high
+            (6_000, 40.0, false, 3),
+            (-20_000, 90.0, false, 3), // the clock was set back
+        ] {
+            st.record_snapshot(&sample_snapshot(t0 + offset_ms, cpu, 50.0), save_now).unwrap();
+            assert_eq!(saved(), expected, "at +{offset_ms} ms");
+        }
+        st.save_samples().unwrap();
+        assert_eq!(saved(), 5);
+
+        st.record_snapshot(&sample_snapshot(t0 + 8_000, 50.0, 50.0), false).unwrap();
+        let history = |window| st.query_history(window, t0 + 10_000).unwrap().points;
+        assert_eq!(history("15m").len(), 6, "a query also finds the sample that was not saved yet");
+        let minutes: Vec<_> = history("6h").iter().map(|p| (p.timestamp, p.cpu_pct)).collect();
+        assert_eq!(minutes, [(t0, 30.0)], "each sample counts once, and never for an earlier minute");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -694,7 +748,7 @@ mod tests {
             snap.cpu.top_processes[0].name = top.into();
             snap.memory.top_processes[0].name = top.into();
             snap.processes_scanned = scanned;
-            st.record_snapshot(&snap).unwrap();
+            st.record_snapshot(&snap, false).unwrap();
         }
 
         let names = |window| {
