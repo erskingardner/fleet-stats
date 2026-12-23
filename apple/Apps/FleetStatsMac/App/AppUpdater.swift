@@ -251,20 +251,23 @@ final class AppUpdater {
             try runTool("/usr/bin/hdiutil", args: [
                 "attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, dmgDest.path
             ])
-            defer {
-                _ = try? runTool("/usr/bin/hdiutil", args: ["detach", mountDir.path, "-force"])
+            // Detaches at the end of this block, not of the function: quitting below never gets that far.
+            do {
+                defer {
+                    _ = try? runTool("/usr/bin/hdiutil", args: ["detach", mountDir.path, "-force"])
+                }
+
+                let mountedApp = mountDir.appendingPathComponent("FleetStats.app")
+                guard fm.fileExists(atPath: mountedApp.path) else {
+                    throw UpdateError.message("FleetStats.app not found inside DMG")
+                }
+
+                // Strict signature + Developer ID Team + Bundle ID verification
+                try verifySignedBundle(at: mountedApp)
+
+                // Copy verified app out of DMG before detaching
+                try fm.copyItem(at: mountedApp, to: stagedApp)
             }
-
-            let mountedApp = mountDir.appendingPathComponent("FleetStats.app")
-            guard fm.fileExists(atPath: mountedApp.path) else {
-                throw UpdateError.message("FleetStats.app not found inside DMG")
-            }
-
-            // Strict signature + Developer ID Team + Bundle ID verification
-            try verifySignedBundle(at: mountedApp)
-
-            // Copy verified app out of DMG before detaching
-            try fm.copyItem(at: mountedApp, to: stagedApp)
 
             // 5. Swap running bundle & relaunch
             phase = .installing
