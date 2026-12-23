@@ -113,7 +113,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    /// Held by tests that create a collector or look for children of this process. Some of them count
+    /// what a collector leaves behind, so another one must not come and go meanwhile.
+    pub static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn top_k_by_selects_and_sorts_highest_k_items() {
@@ -149,6 +154,7 @@ mod tests {
 
     #[test]
     fn skipped_scans_repeat_the_last_lists_and_do_not_inflate_the_next_rates() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pids = |s: &HostSnapshot| {
             let cpu = s.cpu.top_processes.iter().map(|p| p.pid);
             let memory = s.memory.top_processes.iter().map(|p| p.pid);
@@ -169,17 +175,19 @@ mod tests {
         // the time since the skipped sample, it would come out several times too high.
         burn(Duration::from_millis(100));
         let scanned = col.collect(ProcessScan::Usage).snapshot;
-        let own_pct = scanned
+        let own = scanned
             .cpu
             .top_processes
             .iter()
             .find(|p| p.pid == std::process::id())
-            .map(|p| p.cpu_pct)
             .expect("a process that keeps every core busy is a top process");
         let all_cores_pct = scanned.cpu.cores.len() as f64 * 100.0;
         assert!(
-            own_pct <= all_cores_pct * 1.1,
-            "{own_pct:.0}% is more than all cores together ({all_cores_pct:.0}%)"
+            own.cpu_pct <= all_cores_pct * 1.1,
+            "{:.0}% is more than all cores together ({all_cores_pct:.0}%)",
+            own.cpu_pct
         );
+        assert!(own.name.starts_with("fleetd"), "wrong name: {}", own.name);
+        assert_eq!(own.user, resolve_uid(&mut Default::default(), unsafe { libc::geteuid() }));
     }
 }

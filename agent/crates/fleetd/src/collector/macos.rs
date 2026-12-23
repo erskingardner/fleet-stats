@@ -26,9 +26,9 @@ const CPU_STATE_NICE: usize = 3;
 const CPU_STATE_MAX: usize = 4;
 
 const HOST_VM_INFO64: i32 = 4;
+const PROC_ALL_PIDS: u32 = 1;
+const PROC_UID_ONLY: u32 = 4;
 const PROC_PIDTBSDINFO: i32 = 3;
-const PROC_PIDTASKINFO: i32 = 4;
-const RUSAGE_INFO_V4: i32 = 4;
 const MNT_NOWAIT: i32 = 2;
 const MNT_LOCAL: u32 = 0x00001000;
 
@@ -105,70 +105,6 @@ struct ProcBsdInfo {
     pbi_start_tvusec: u64,
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ProcTaskInfo {
-    pti_virtual_size: u64,
-    pti_resident_size: u64,
-    pti_total_user: u64,
-    pti_total_system: u64,
-    pti_threads_user: u64,
-    pti_threads_system: u64,
-    pti_policy: i32,
-    pti_faults: i32,
-    pti_pageins: i32,
-    pti_cow_faults: i32,
-    pti_messages_sent: i32,
-    pti_messages_received: i32,
-    pti_syscalls_mach: i32,
-    pti_syscalls_unix: i32,
-    pti_csw: i32,
-    pti_threadnum: i32,
-    pti_numrunning: i32,
-    pti_priority: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RusageInfoV4 {
-    ri_uuid: [u8; 16],
-    ri_user_time: u64,
-    ri_system_time: u64,
-    ri_pkg_idle_wkups: u64,
-    ri_interrupt_wkups: u64,
-    ri_pageins: u64,
-    ri_wired_size: u64,
-    ri_resident_size: u64,
-    ri_phys_footprint: u64,
-    ri_proc_start_abstime: u64,
-    ri_proc_exit_abstime: u64,
-    ri_child_user_time: u64,
-    ri_child_system_time: u64,
-    ri_child_pkg_idle_wkups: u64,
-    ri_child_interrupt_wkups: u64,
-    ri_child_pageins: u64,
-    ri_child_elapsed_abstime: u64,
-    ri_diskio_bytesread: u64,
-    ri_diskio_byteswritten: u64,
-    ri_cpu_time_qos_default: u64,
-    ri_cpu_time_qos_maintenance: u64,
-    ri_cpu_time_qos_background: u64,
-    ri_cpu_time_qos_utility: u64,
-    ri_cpu_time_qos_legacy: u64,
-    ri_cpu_time_qos_user_initiated: u64,
-    ri_cpu_time_qos_user_interactive: u64,
-    ri_billed_system_time: u64,
-    ri_serviced_system_time: u64,
-    ri_logical_writes: u64,
-    ri_lifetime_max_phys_footprint: u64,
-    ri_instructions: u64,
-    ri_cycles: u64,
-    ri_billed_energy: u64,
-    ri_serviced_energy: u64,
-    ri_interval_max_phys_footprint: u64,
-    ri_runnable_time: u64,
-}
-
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 struct IfData64 {
@@ -231,7 +167,6 @@ unsafe extern "C" {
         host_info_out_cnt: *mut u32,
     ) -> i32;
     fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
-    fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
     fn proc_pidinfo(
         pid: i32,
         flavor: i32,
@@ -239,7 +174,6 @@ unsafe extern "C" {
         buffer: *mut c_void,
         buffersize: i32,
     ) -> i32;
-    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
 }
 
 // IOKit & CoreFoundation minimal FFI for block storage byte counters
@@ -255,17 +189,19 @@ unsafe extern "C" {
     ) -> i32;
     fn IOIteratorNext(iterator: u32) -> u32;
     fn IOObjectRelease(object: u32) -> i32;
-    fn IORegistryEntryCreateCFProperties(
+    fn IORegistryEntryCreateCFProperty(
         entry: u32,
-        properties: *mut *mut c_void,
+        key: *const c_void,
         allocator: *const c_void,
         options: u32,
-    ) -> i32;
-    fn IORegistryEntryGetChildIterator(
+    ) -> *const c_void;
+    fn IORegistryEntrySearchCFProperty(
         entry: u32,
         plane: *const libc::c_char,
-        iterator: *mut u32,
-    ) -> i32;
+        key: *const c_void,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *const c_void;
 
     fn CFRelease(cf: *const c_void);
     fn CFStringCreateWithCString(
@@ -287,6 +223,7 @@ unsafe extern "C" {
     fn CFStringGetTypeID() -> usize;
 }
 
+const K_IO_REGISTRY_ITERATE_RECURSIVELY: u32 = 1;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 // Target 4s nettop cadence with 500ms tolerance so 2s sampler jitter doesn't slip polls to 6s.
@@ -315,6 +252,7 @@ pub struct MacosCollector {
     prev_procs: HashMap<u32, ProcessTotals>,
     top_processes: TopProcesses,
     uid_cache: HashMap<u32, String>,
+    disk_drivers: Vec<DiskDriver>,
     prev_disk_io: HashMap<String, (u64, u64)>,
     prev_if_bytes: HashMap<String, (u64, u64)>,
     last_nettop_attempt: Option<Instant>,
@@ -376,6 +314,7 @@ impl MacosCollector {
             prev_procs: HashMap::new(),
             top_processes: TopProcesses::default(),
             uid_cache: HashMap::new(),
+            disk_drivers: Vec::new(),
             prev_disk_io: HashMap::new(),
             prev_if_bytes: HashMap::new(),
             last_nettop_attempt: None,
@@ -457,21 +396,15 @@ impl MacosCollector {
     fn scan_processes(&mut self) {
         struct CpuCandidate {
             pid: u32,
-            uid: u32,
-            name: [libc::c_char; 32],
             cpu_pct: f64,
             memory_bytes: u64,
         }
         struct MemCandidate {
             pid: u32,
-            uid: u32,
-            name: [libc::c_char; 32],
             memory_bytes: u64,
         }
         struct DiskCandidate {
             pid: u32,
-            uid: u32,
-            name: [libc::c_char; 32],
             read_bps: u64,
             write_bps: u64,
             total_bps: u64,
@@ -483,7 +416,7 @@ impl MacosCollector {
             .replace(now)
             .map_or(0.0, |prev| now.duration_since(prev).as_secs_f64());
 
-        list_all_pids_into(&mut self.pids_buf);
+        list_readable_pids_into(&mut self.pids_buf);
         let mut next_prev = HashMap::with_capacity(self.pids_buf.len());
         if self.uid_cache.len() > MAX_UID_CACHE_ENTRIES {
             self.uid_cache.clear();
@@ -497,64 +430,14 @@ impl MacosCollector {
             if pid <= 0 {
                 continue;
             }
-            let mut bsd: ProcBsdInfo = unsafe { zeroed() };
-            let got_bsd = unsafe {
-                proc_pidinfo(
-                    pid,
-                    PROC_PIDTBSDINFO,
-                    0,
-                    &mut bsd as *mut _ as *mut c_void,
-                    size_of::<ProcBsdInfo>() as i32,
-                )
-            };
-            if got_bsd <= 0 {
-                continue;
-            }
-            let Some(raw_name) = extract_proc_name_buf(&bsd) else {
+            let Some(usage) = read_usage(pid) else {
                 continue;
             };
-
-            let mut rusage: RusageInfoV4 = unsafe { zeroed() };
-            let got_rusage = unsafe {
-                proc_pid_rusage(pid, RUSAGE_INFO_V4, &mut rusage as *mut _ as *mut c_void) == 0
-            };
-
-            // RUSAGE_INFO_V4 already provides CPU ticks, physical footprint, resident size, and
-            // disk I/O in one syscall; only fall back to PROC_PIDTASKINFO if rusage fails.
-            let (cpu_ticks, mem_bytes, disk_read, disk_write) = if got_rusage {
-                let ticks = rusage.ri_user_time.saturating_add(rusage.ri_system_time);
-                let mem = if rusage.ri_phys_footprint > 0 {
-                    rusage.ri_phys_footprint
-                } else {
-                    rusage.ri_resident_size
-                };
-                (
-                    ticks,
-                    mem,
-                    rusage.ri_diskio_bytesread,
-                    rusage.ri_diskio_byteswritten,
-                )
+            let cpu_ticks = usage.ri_user_time.saturating_add(usage.ri_system_time);
+            let mem_bytes = if usage.ri_phys_footprint > 0 {
+                usage.ri_phys_footprint
             } else {
-                let mut task: ProcTaskInfo = unsafe { zeroed() };
-                let got_task = unsafe {
-                    proc_pidinfo(
-                        pid,
-                        PROC_PIDTASKINFO,
-                        0,
-                        &mut task as *mut _ as *mut c_void,
-                        size_of::<ProcTaskInfo>() as i32,
-                    )
-                };
-                if got_task > 0 {
-                    (
-                        task.pti_total_user.saturating_add(task.pti_total_system),
-                        task.pti_resident_size,
-                        0,
-                        0,
-                    )
-                } else {
-                    (0, 0, 0, 0)
-                }
+                usage.ri_resident_size
             };
 
             let cpu_ns = (cpu_ticks as u128 * self.timebase.numer as u128
@@ -563,8 +446,8 @@ impl MacosCollector {
             let pid_u32 = pid as u32;
             let totals = ProcessTotals {
                 cpu_ns,
-                disk_read,
-                disk_write,
+                disk_read: usage.ri_diskio_bytesread,
+                disk_write: usage.ri_diskio_byteswritten,
             };
             if dt_secs > 0.05 {
                 let (cpu_pct, read_bps, write_bps) =
@@ -572,8 +455,6 @@ impl MacosCollector {
                 if cpu_pct >= 0.05 {
                     cpu_candidates.push(CpuCandidate {
                         pid: pid_u32,
-                        uid: bsd.pbi_uid,
-                        name: raw_name,
                         cpu_pct,
                         memory_bytes: mem_bytes,
                     });
@@ -583,8 +464,6 @@ impl MacosCollector {
                 if total_bps > 0 {
                     disk_candidates.push(DiskCandidate {
                         pid: pid_u32,
-                        uid: bsd.pbi_uid,
-                        name: raw_name,
                         read_bps,
                         write_bps,
                         total_bps,
@@ -595,8 +474,6 @@ impl MacosCollector {
             if mem_bytes > 0 {
                 mem_candidates.push(MemCandidate {
                     pid: pid_u32,
-                    uid: bsd.pbi_uid,
-                    name: raw_name,
                     memory_bytes: mem_bytes,
                 });
             }
@@ -616,41 +493,70 @@ impl MacosCollector {
             b.total_bps.cmp(&a.total_bps)
         });
 
+        // Each name takes another system call, so only the listed processes get one.
         let cpu_list = cpu_candidates
             .into_iter()
-            .map(|c| ProcessCpu {
-                pid: c.pid,
-                name: cstr_to_string(&c.name),
-                user: resolve_uid(&mut self.uid_cache, c.uid),
-                cpu_pct: c.cpu_pct,
-                memory_bytes: c.memory_bytes,
+            .filter_map(|c| {
+                let (name, user) = self.name_and_user(c.pid)?;
+                Some(ProcessCpu {
+                    pid: c.pid,
+                    name,
+                    user,
+                    cpu_pct: c.cpu_pct,
+                    memory_bytes: c.memory_bytes,
+                })
             })
             .collect();
 
         let mem_list = mem_candidates
             .into_iter()
-            .map(|c| ProcessMemory {
-                pid: c.pid,
-                name: cstr_to_string(&c.name),
-                user: resolve_uid(&mut self.uid_cache, c.uid),
-                memory_bytes: c.memory_bytes,
-                oom_score: None,
+            .filter_map(|c| {
+                let (name, user) = self.name_and_user(c.pid)?;
+                Some(ProcessMemory {
+                    pid: c.pid,
+                    name,
+                    user,
+                    memory_bytes: c.memory_bytes,
+                    oom_score: None,
+                })
             })
             .collect();
 
         let disk_list = disk_candidates
             .into_iter()
-            .map(|c| ProcessDiskIo {
-                pid: c.pid,
-                name: cstr_to_string(&c.name),
-                user: resolve_uid(&mut self.uid_cache, c.uid),
-                read_bps: c.read_bps,
-                write_bps: c.write_bps,
-                total_bps: c.total_bps,
+            .filter_map(|c| {
+                let (name, user) = self.name_and_user(c.pid)?;
+                Some(ProcessDiskIo {
+                    pid: c.pid,
+                    name,
+                    user,
+                    read_bps: c.read_bps,
+                    write_bps: c.write_bps,
+                    total_bps: c.total_bps,
+                })
             })
             .collect();
 
         self.top_processes = (cpu_list, mem_list, disk_list);
+    }
+
+    /// None if the process has exited in the meantime.
+    fn name_and_user(&mut self, pid: u32) -> Option<(String, String)> {
+        let mut bsd: ProcBsdInfo = unsafe { zeroed() };
+        let got_bsd = unsafe {
+            proc_pidinfo(
+                pid as i32,
+                PROC_PIDTBSDINFO,
+                0,
+                &mut bsd as *mut _ as *mut c_void,
+                size_of::<ProcBsdInfo>() as i32,
+            )
+        };
+        if got_bsd <= 0 {
+            return None;
+        }
+        let name = cstr_to_string(&extract_proc_name_buf(&bsd)?);
+        Some((name, resolve_uid(&mut self.uid_cache, bsd.pbi_uid)))
     }
 
     fn collect_memory(&self, top_processes: Vec<ProcessMemory>) -> MemoryMetrics {
@@ -734,7 +640,7 @@ impl MacosCollector {
 
     fn collect_disks(&mut self, dt_secs: f64, top_processes: Vec<ProcessDiskIo>) -> DiskMetrics {
         // Read per-block-device IOKit byte totals
-        let io_totals = read_iokit_disk_bytes();
+        let io_totals = read_iokit_disk_bytes(&self.disk_drivers);
         let mut dev_rates: HashMap<String, (u64, u64)> = HashMap::new();
         let mut total_read_bps = 0_u64;
         let mut total_write_bps = 0_u64;
@@ -1071,6 +977,8 @@ impl PlatformCollector for MacosCollector {
         let load_avg = read_loadavg();
         if scan != ProcessScan::Skip {
             self.scan_processes();
+            // Finding the disks costs as much as reading them, and they rarely change.
+            self.disk_drivers = find_disk_drivers();
         }
         let (top_cpu, top_mem, top_disk) = self.top_processes.clone();
         let memory = self.collect_memory(top_mem);
@@ -1170,26 +1078,41 @@ fn read_loadavg() -> [f64; 3] {
     load
 }
 
-fn list_all_pids_into(pids: &mut Vec<i32>) {
+/// Lists the processes whose usage macOS lets this user read: their own, or all of them for root.
+fn list_readable_pids_into(pids: &mut Vec<i32>) {
     pids.clear();
-    let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    let euid = unsafe { libc::geteuid() };
+    let kind = if euid == 0 { PROC_ALL_PIDS } else { PROC_UID_ONLY };
+    // Without a buffer, proc_listpids returns the size that all processes would need.
+    let estimated = unsafe { libc::proc_listpids(kind, euid, std::ptr::null_mut(), 0) };
     if estimated <= 0 {
         return;
     }
-    let capacity = (estimated as usize) + 64;
-    pids.resize(capacity, 0);
-    // Apple's proc_listallpids returns the number of PIDs written (not bytes).
-    let count = unsafe {
-        proc_listallpids(
+    pids.resize(estimated as usize / size_of::<i32>() + 64, 0);
+    let written = unsafe {
+        libc::proc_listpids(
+            kind,
+            euid,
             pids.as_mut_ptr() as *mut c_void,
             (pids.len() * size_of::<i32>()) as i32,
         )
     };
-    if count <= 0 {
-        pids.clear();
-        return;
-    }
-    pids.truncate((count as usize).min(pids.len()));
+    pids.truncate(written.max(0) as usize / size_of::<i32>());
+}
+
+/// What a process has used since it started. None if it has exited or belongs to someone else.
+fn read_usage(pid: i32) -> Option<libc::rusage_info_v2> {
+    let mut usage: libc::rusage_info_v2 = unsafe { zeroed() };
+    // Later versions add counters that nothing here needs and that take the kernel longer to read.
+    let ok = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            &mut usage as *mut _ as *mut libc::rusage_info_t,
+        ) == 0
+    };
+    // An exited process keeps reporting its usage until its parent has waited for it.
+    (ok && usage.ri_proc_exit_abstime == 0).then_some(usage)
 }
 
 fn extract_proc_name_buf(bsd: &ProcBsdInfo) -> Option<[libc::c_char; 32]> {
@@ -1372,101 +1295,98 @@ fn read_macos_ifmib_counters() -> HashMap<String, (u64, u64)> {
     map
 }
 
-fn read_iokit_disk_bytes() -> HashMap<String, (u64, u64)> {
-    let mut map = HashMap::new();
+/// The driver of one disk, which counts the bytes read and written.
+struct DiskDriver {
+    entry: u32,
+    bsd_name: String,
+}
+
+impl Drop for DiskDriver {
+    fn drop(&mut self) {
+        unsafe {
+            IOObjectRelease(self.entry);
+        }
+    }
+}
+
+fn find_disk_drivers() -> Vec<DiskDriver> {
+    let mut drivers = Vec::new();
     unsafe {
-        let class_name = CString::new("IOBlockStorageDriver").unwrap();
-        let matching = IOServiceMatching(class_name.as_ptr());
+        let matching = IOServiceMatching(c"IOBlockStorageDriver".as_ptr());
         if matching.is_null() {
-            return map;
+            return drivers;
         }
         let mut iter: u32 = 0;
         if IOServiceGetMatchingServices(kIOMainPortDefault, matching, &mut iter) != 0 {
-            return map;
+            return drivers;
         }
 
-        let stats_key = cf_string("Statistics");
-        let read_key = cf_string("Bytes (Read)");
-        let write_key = cf_string("Bytes (Write)");
         let bsd_key = cf_string("BSD Name");
-        let io_plane = CString::new("IOService").unwrap();
-
-        let mut idx = 0_usize;
         loop {
             let entry = IOIteratorNext(iter);
             if entry == 0 {
                 break;
             }
-            let mut props: *mut c_void = std::ptr::null_mut();
-            if IORegistryEntryCreateCFProperties(entry, &mut props, std::ptr::null(), 0) == 0
-                && !props.is_null()
-            {
-                let stats_dict = CFDictionaryGetValue(props, stats_key);
-                if !stats_dict.is_null() && CFGetTypeID(stats_dict) == CFDictionaryGetTypeID() {
-                    let read_bytes = cf_dict_i64(stats_dict, read_key).unwrap_or(0).max(0) as u64;
-                    let write_bytes = cf_dict_i64(stats_dict, write_key).unwrap_or(0).max(0) as u64;
-
-                    let bsd_name = find_child_bsd_name(entry, io_plane.as_ptr(), bsd_key)
-                        .unwrap_or_else(|| format!("disk{idx}"));
-                    map.insert(bsd_name, (read_bytes, write_bytes));
-                }
-                CFRelease(props);
-            }
-            IOObjectRelease(entry);
-            idx += 1;
+            let bsd_name =
+                find_bsd_name(entry, bsd_key).unwrap_or_else(|| format!("disk{}", drivers.len()));
+            drivers.push(DiskDriver { entry, bsd_name });
         }
-
-        CFRelease(stats_key);
-        CFRelease(read_key);
-        CFRelease(write_key);
         CFRelease(bsd_key);
         IOObjectRelease(iter);
     }
-    map
+    drivers
 }
 
-unsafe fn find_child_bsd_name(
-    parent: u32,
-    plane: *const libc::c_char,
-    bsd_key: *const c_void,
-) -> Option<String> {
+/// The name of the disk below this driver, such as `disk0`.
+unsafe fn find_bsd_name(driver: u32, bsd_key: *const c_void) -> Option<String> {
     unsafe {
-        let mut child_iter: u32 = 0;
-        if IORegistryEntryGetChildIterator(parent, plane, &mut child_iter) != 0 {
+        let val = IORegistryEntrySearchCFProperty(
+            driver,
+            c"IOService".as_ptr(),
+            bsd_key,
+            std::ptr::null(),
+            K_IO_REGISTRY_ITERATE_RECURSIVELY,
+        );
+        if val.is_null() {
             return None;
         }
-        let mut found = None;
-        loop {
-            let child = IOIteratorNext(child_iter);
-            if child == 0 {
-                break;
-            }
-            let mut props: *mut c_void = std::ptr::null_mut();
-            if IORegistryEntryCreateCFProperties(child, &mut props, std::ptr::null(), 0) == 0
-                && !props.is_null()
-            {
-                let val = CFDictionaryGetValue(props, bsd_key);
-                if !val.is_null() && CFGetTypeID(val) == CFStringGetTypeID() {
-                    let mut buf = [0 as libc::c_char; 64];
-                    if CFStringGetCString(
-                        val,
-                        buf.as_mut_ptr(),
-                        buf.len() as isize,
-                        K_CF_STRING_ENCODING_UTF8,
-                    ) {
-                        found = Some(cstr_to_string(&buf));
-                    }
-                }
-                CFRelease(props);
-            }
-            IOObjectRelease(child);
-            if found.is_some() {
-                break;
-            }
-        }
-        IOObjectRelease(child_iter);
-        found
+        let mut buf = [0 as libc::c_char; 64];
+        let found = CFGetTypeID(val) == CFStringGetTypeID()
+            && CFStringGetCString(
+                val,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            );
+        CFRelease(val);
+        found.then(|| cstr_to_string(&buf))
     }
+}
+
+fn read_iokit_disk_bytes(drivers: &[DiskDriver]) -> HashMap<String, (u64, u64)> {
+    let mut map = HashMap::new();
+    unsafe {
+        let stats_key = cf_string("Statistics");
+        let read_key = cf_string("Bytes (Read)");
+        let write_key = cf_string("Bytes (Write)");
+        for driver in drivers {
+            let stats_dict =
+                IORegistryEntryCreateCFProperty(driver.entry, stats_key, std::ptr::null(), 0);
+            if stats_dict.is_null() {
+                continue;
+            }
+            if CFGetTypeID(stats_dict) == CFDictionaryGetTypeID() {
+                let read_bytes = cf_dict_i64(stats_dict, read_key).unwrap_or(0).max(0) as u64;
+                let write_bytes = cf_dict_i64(stats_dict, write_key).unwrap_or(0).max(0) as u64;
+                map.insert(driver.bsd_name.clone(), (read_bytes, write_bytes));
+            }
+            CFRelease(stats_dict);
+        }
+        CFRelease(stats_key);
+        CFRelease(read_key);
+        CFRelease(write_key);
+    }
+    map
 }
 
 unsafe fn cf_string(s: &str) -> *const c_void {
@@ -1754,12 +1674,10 @@ fn clamp_pct(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::collector::tests::PROCESS_TEST_LOCK;
+    use std::path::Path;
 
     const MACH_PORT_RIGHT_SEND: u32 = 0;
-
-    // Serialize tests that inspect process-wide child PIDs or Mach host-port refcounts.
-    static PROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     unsafe extern "C" {
         fn mach_port_get_refs(
@@ -1786,7 +1704,7 @@ mod tests {
     fn child_pids_named(ppid: u32, target_name: &str) -> Vec<i32> {
         let mut found = Vec::new();
         let mut pids = Vec::new();
-        list_all_pids_into(&mut pids);
+        list_readable_pids_into(&mut pids);
         for pid in pids {
             if pid <= 0 {
                 continue;
@@ -1979,27 +1897,69 @@ brandnew.999,999999,999999,
     }
 
     #[test]
-    fn list_all_pids_into_returns_full_process_list_including_self() {
-        let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
-        assert!(estimated > 0);
-        let mut pids = Vec::new();
-        list_all_pids_into(&mut pids);
-        let self_pid = std::process::id() as i32;
-        assert!(
-            pids.contains(&self_pid),
-            "expected current PID {self_pid} in returned PID list (len={})",
-            pids.len()
-        );
-        assert!(
-            pids.contains(&1),
-            "expected launchd PID 1 in returned PID list (len={})",
-            pids.len()
-        );
-        // Catch regressions that accidentally divide proc_listallpids's PID count by sizeof(i32).
-        assert!(
-            pids.len() * 2 >= estimated as usize,
-            "expected ~{estimated} PIDs, got only {}",
-            pids.len()
-        );
+    fn every_process_with_readable_usage_is_listed() {
+        let all_pids = || {
+            let mut pids = vec![0_i32; 65_536];
+            let count = unsafe {
+                libc::proc_listallpids(
+                    pids.as_mut_ptr() as *mut c_void,
+                    (pids.len() * size_of::<i32>()) as i32,
+                )
+            };
+            pids.truncate(count.max(0) as usize);
+            pids
+        };
+        let before = all_pids();
+        let mut listed = Vec::new();
+        list_readable_pids_into(&mut listed);
+        let after = all_pids();
+
+        assert!(listed.contains(&(std::process::id() as i32)));
+        // Processes that started or exited in between may or may not be listed.
+        let missing: Vec<i32> = before
+            .into_iter()
+            .filter(|pid| {
+                after.contains(pid) && !listed.contains(pid) && read_usage(*pid).is_some()
+            })
+            .collect();
+        assert!(missing.is_empty(), "not listed: {missing:?}");
+    }
+
+    #[test]
+    fn exited_processes_have_no_usage() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let mut info: libc::siginfo_t = unsafe { zeroed() };
+        // Waits for the exit without cleaning up after the process, as a careless parent would.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let usage = read_usage(child.id() as i32);
+        child.wait().unwrap();
+
+        assert_eq!(rc, 0);
+        assert!(usage.is_none(), "it would take the place of a running process in the lists");
+    }
+
+    #[test]
+    fn every_sample_reads_the_disk_totals() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut col = MacosCollector::new();
+        for scan in [ProcessScan::Usage, ProcessScan::Skip] {
+            col.prev_disk_io.clear();
+            col.collect(scan);
+            let totals = &col.prev_disk_io;
+            // The startup disk has been read from, or this test would not be running.
+            assert!(
+                totals
+                    .iter()
+                    .any(|(name, (read, _))| *read > 0 && Path::new("/dev").join(name).exists()),
+                "{scan:?}: {totals:?}"
+            );
+        }
     }
 }
