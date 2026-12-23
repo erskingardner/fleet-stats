@@ -4,6 +4,7 @@ use crate::model::{
 use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
 /// How often `last_seen_ms` is saved.
@@ -12,6 +13,7 @@ const HEARTBEAT_MS: i64 = 60_000;
 pub struct Storage {
     conn: Mutex<Connection>,
     unsaved: Mutex<Vec<HistoryPoint>>,
+    stopping: AtomicBool,
     raw_retention_ms: i64,
     rollup_retention_ms: i64,
     last_rollup_bucket: Mutex<i64>,
@@ -97,6 +99,7 @@ impl Storage {
         Ok(Self {
             conn: Mutex::new(conn),
             unsaved: Mutex::new(Vec::new()),
+            stopping: AtomicBool::new(false),
             raw_retention_ms: (raw_retention_hours.max(1) as i64) * 3_600_000,
             rollup_retention_ms: (rollup_retention_days.max(1) as i64) * 86_400_000,
             last_rollup_bucket: Mutex::new(0),
@@ -210,7 +213,10 @@ impl Storage {
         Ok(None)
     }
 
+    /// The sampler goes on until the process ends, so from now on no sample waits in memory.
     pub fn mark_clean_shutdown(&self) {
+        // Set first, so that a sample which just misses this save is saved on its own.
+        self.stopping.store(true, Ordering::Relaxed);
         if let Err(e) = self.save_samples() {
             warn!(error = %e, "failed saving the last samples");
         }
@@ -222,10 +228,11 @@ impl Storage {
         }
     }
 
-    /// Adds a sample to the history. Unless `save_now`, it stays in memory until the next `save_samples`.
+    /// Adds a sample to the history. Unless `save_now` or the agent is stopping, it stays in memory until
+    /// the next `save_samples`.
     pub fn record_snapshot(&self, snap: &HostSnapshot, save_now: bool) -> Result<(), String> {
         self.unsaved.lock().map_err(|e| e.to_string())?.push(snap.into());
-        if save_now { self.save_samples() } else { Ok(()) }
+        if save_now || self.stopping.load(Ordering::Relaxed) { self.save_samples() } else { Ok(()) }
     }
 
     /// Saves the samples that are still only in memory.

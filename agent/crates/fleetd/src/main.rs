@@ -934,7 +934,11 @@ mod tests {
         let _ = tokio::time::timeout(killed_after, shut_down(listeners, &state.storage)).await;
 
         let next_start = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
-        assert_eq!(next_start.query_history("15m", now).unwrap().points.len(), 1);
+        let saved = || next_start.query_history("15m", now).unwrap().points.len();
+        assert_eq!(saved(), 1);
+        // The sampler goes on until the kill.
+        state.storage.record_snapshot(&test_snapshot(now + 2_000), false).unwrap();
+        assert_eq!(saved(), 2);
         let reboot = next_start.check_boot_and_record_startup("boot-2", now + 60_000).unwrap();
         assert!(reboot.is_none(), "a normal reboot is not unexpected");
         let _ = std::fs::remove_dir_all(&dir);
