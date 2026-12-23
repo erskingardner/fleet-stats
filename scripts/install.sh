@@ -138,7 +138,7 @@ if [ "$OS" = "linux" ]; then
 
   if systemctl is-active --quiet fleetd.service 2>/dev/null; then
     echo "==> Stopping existing fleetd service..."
-    systemctl kill -s KILL fleetd.service 2>/dev/null || true
+    # Don't kill it first: the agent saves its latest samples when it is asked to stop.
     systemctl stop fleetd.service 2>/dev/null || true
   fi
 
