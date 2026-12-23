@@ -291,10 +291,10 @@ private struct FleetMachinesSettingsTab: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if let snap = st?.snapshot, st?.status.isOnline == true {
+                                if let point = st?.summary?.point, st?.status.isOnline == true {
                                     HStack(spacing: 8) {
-                                        Text(String(format: "CPU %.0f%%", snap.cpu.totalPct))
-                                        Text(String(format: "RAM %.0f%%", snap.memory.usedPct))
+                                        Text(String(format: "CPU %.0f%%", point.cpuPct))
+                                        Text(String(format: "RAM %.0f%%", point.memUsedPct))
                                     }
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)

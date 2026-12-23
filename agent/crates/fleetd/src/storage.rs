@@ -207,13 +207,12 @@ impl Storage {
     }
 
     pub fn record_snapshot(&self, snap: &HostSnapshot) -> Result<(), String> {
-        let swap_pct = if snap.memory.swap_total_bytes > 0 {
-            (snap.memory.swap_used_bytes as f64 / snap.memory.swap_total_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
-        let top_cpu = snap.cpu.top_processes.first().map(|p| p.name.clone());
-        let top_mem = snap.memory.top_processes.first().map(|p| p.name.clone());
+        let HistoryPoint {
+            swap_used_pct: swap_pct,
+            top_cpu_proc: top_cpu,
+            top_mem_proc: top_mem,
+            ..
+        } = snap.into();
 
         {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;

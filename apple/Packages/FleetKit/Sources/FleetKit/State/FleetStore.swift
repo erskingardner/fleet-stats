@@ -5,11 +5,18 @@ import Observation
 @MainActor
 public final class HostRuntimeState {
     public var status: HostConnectionStatus = .connecting
+    /// The last full details received. Older than `summary` unless this host is open in the popover.
     public var snapshot: HostSnapshot? {
         didSet {
             let nextOs = snapshot?.host.os
             if hostOs != nextOs { hostOs = nextOs }
-            let nextAlerts = snapshot?.activeAlerts ?? []
+            summary = snapshot.map(HostSummary.init(from:))
+        }
+    }
+    /// The newest values, whichever kind of message brought them.
+    public internal(set) var summary: HostSummary? {
+        didSet {
+            let nextAlerts = summary?.activeAlerts ?? []
             if activeAlerts != nextAlerts { activeAlerts = nextAlerts }
         }
     }
@@ -23,6 +30,7 @@ public final class HostRuntimeState {
     public var alertConfig: AlertConfig?
     public var agentVersion: String?
     public var lastSeenAt: Date?
+    @ObservationIgnored var isRefreshingSnapshot = false
     @ObservationIgnored private var streamedLivePoints: [HistoryPoint] = []
 
     public init() {}
@@ -103,6 +111,8 @@ public final class FleetStore {
     public var selectedTab: MetricTab = .cpu
     public var selectedWindow: HistoryWindow = .live
     public var showingEvents: Bool = false
+    /// While true, the selected host is asked for a full snapshot after every message it streams.
+    public var isShowingDetails: Bool = false
 
     /// Per-host timestamp watermark (epoch ms); events at or before this are cleared/read.
     public var clearedBeforeMs: [UUID: Int64] = [:]
@@ -145,9 +155,9 @@ public final class FleetStore {
         hosts.first(where: \.isLocal) ?? hosts.first
     }
 
-    public var localSnapshot: HostSnapshot? {
+    public var localSummary: HostSummary? {
         guard let id = localHost?.id else { return nil }
-        return states[id]?.snapshot
+        return states[id]?.summary
     }
 
     public var selectedHost: FleetHostConfig? {
@@ -362,6 +372,27 @@ public final class FleetStore {
         }
     }
 
+    /// Starts a request for full details and returns at once, so that a slow host cannot hold up
+    /// alerts, history or anything else.
+    public func refreshSnapshot(for hostID: UUID) {
+        guard let host = hosts.first(where: { $0.id == hostID && $0.enabled }) else { return }
+        refreshSnapshot(host: host, token: tokenLoader(hostID) ?? "")
+    }
+
+    private func refreshSnapshot(host: FleetHostConfig, token: String) {
+        // A host that is slow to answer gets one request at a time.
+        guard let state = states[host.id], !state.isRefreshingSnapshot else { return }
+        state.isRefreshingSnapshot = true
+        Task {
+            defer { state.isRefreshingSnapshot = false }
+            guard let snapshot = try? await client.fetchSnapshot(host: host, token: token),
+                  // The stream may have delivered this snapshot already, or something newer.
+                  snapshot.timestamp != state.snapshot?.timestamp,
+                  snapshot.timestamp >= state.summary?.point.timestamp ?? 0 else { return }
+            state.snapshot = snapshot
+        }
+    }
+
     public func refreshHistory(for hostID: UUID, window: HistoryWindow) async {
         guard let host = hosts.first(where: { $0.id == hostID }),
               let state = states[hostID] else { return }
@@ -449,6 +480,11 @@ public final class FleetStore {
                                 }
                             }
                             self.handleStreamMessage(msg, for: currentHost)
+                            // Ask even after a full snapshot: an agent stops measuring each app's
+                            // traffic once nobody asks.
+                            if self.isShowingDetails, self.selectedHost?.id == hostID {
+                                self.refreshSnapshot(host: currentHost, token: token)
+                            }
                         }
                         // Stream ended cleanly; reconnect shortly
                         self.markDisconnected(host: currentHost, reason: "Connection closed")
@@ -495,6 +531,9 @@ public final class FleetStore {
         case .snapshot(let snap):
             state.snapshot = snap
             state.appendLivePoint(HistoryPoint(from: snap))
+        case .summary(let summary):
+            state.summary = summary
+            state.appendLivePoint(summary.point)
         case .event(let ev):
             var seen = seenEventIDs[host.id] ?? []
             if seen.insert(ev.id).inserted {

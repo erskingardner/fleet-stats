@@ -242,6 +242,7 @@ async fn run_server(
         storage: storage.clone(),
         alert_engine,
         tx: tx.clone(),
+        summary_tx: broadcast::Sender::new(64),
         sse_slots: AppState::new_sse_semaphore(),
         started_at: Instant::now(),
         last_snapshot_req_ms: AtomicU64::new(0),
@@ -514,7 +515,7 @@ async fn shutdown_signal(parent_pid: Option<i32>) {
 }
 
 /// Returns whether per-process network telemetry should be collected for this tick.
-/// Active SSE subscribers always enable collection; HTTP `/v1/snapshot` pollers keep it active
+/// Full-detail SSE subscribers always enable collection; HTTP `/v1/snapshot` pollers keep it active
 /// for at least 60s (or 6 sampler intervals when `interval_secs > 10`) so slow pollers establish
 /// and retain a rate baseline without burning CPU on idle headless hosts.
 fn should_collect_net_procs(
@@ -548,21 +549,40 @@ async fn publish_snapshot(
         Ok(Ok(())) => {}
     }
 
+    let previous = state
+        .latest_snapshot
+        .write()
+        .await
+        .replace(Arc::clone(&snapshot));
+
+    if state.tx.receiver_count() > 0
+        && let Some(ev) = BroadcastEvent::from_snapshot(&snapshot)
     {
-        let mut latest = state.latest_snapshot.write().await;
-        *latest = Some(Arc::clone(&snapshot));
+        let _ = state.tx.send(ev);
     }
 
-    if state.tx.receiver_count() > 0 {
-        if let Some(ev) = BroadcastEvent::from_snapshot(&snapshot) {
-            let _ = state.tx.send(ev);
+    if state.summary_tx.receiver_count() > 0 {
+        // If this host dies, the app keeps showing the last details it received. Send those once a
+        // minute, and on every tick while CPU or memory is high.
+        let minute = snapshot.timestamp / 60_000;
+        let send_details = previous.is_none_or(|p| p.timestamp / 60_000 != minute)
+            || state.alert_engine.lock().await.is_cpu_or_memory_high();
+        let ev = if send_details {
+            BroadcastEvent::from_snapshot(&snapshot)
+        } else {
+            BroadcastEvent::from_message(&StreamMessage::Summary {
+                data: snapshot.as_ref().into(),
+            })
+        };
+        if let Some(ev) = ev {
+            let _ = state.summary_tx.send(ev);
         }
-        for fleet_ev in new_events {
-            if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Event {
-                data: fleet_ev,
-            }) {
-                let _ = state.tx.send(ev);
-            }
+    }
+
+    for fleet_ev in new_events {
+        if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Event { data: fleet_ev }) {
+            let _ = state.tx.send(ev.clone());
+            let _ = state.summary_tx.send(ev);
         }
     }
 }
@@ -571,28 +591,9 @@ async fn publish_snapshot(
 mod tests {
     use super::*;
 
-    #[test]
-    fn demand_gate_handles_idle_slow_pollers_and_large_intervals() {
-        // Idle host: no SSE clients and no snapshot request yet.
-        assert!(!should_collect_net_procs(false, 0, 5_000, 2));
-        // Active SSE subscriber always enables collection.
-        assert!(should_collect_net_procs(true, 0, 5_000, 2));
-
-        // Slow 30s /v1/snapshot poller stays active across the 30s gap (60s window).
-        let req_at_10s = 10_000 + 1;
-        assert!(should_collect_net_procs(false, req_at_10s, 40_000, 2));
-        // Transitions back to idle after 60s without requests.
-        assert!(!should_collect_net_procs(false, req_at_10s, 70_000, 2));
-
-        // Large sampler interval (20s) scales window to 6 * 20s = 120s so baselines form.
-        assert!(should_collect_net_procs(false, req_at_10s, 125_000, 20));
-        assert!(!should_collect_net_procs(false, req_at_10s, 130_000, 20));
-    }
-
-    #[tokio::test]
-    async fn publish_snapshot_updates_latest_before_broadcast() {
+    fn test_state() -> (Arc<AppState>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "fleetd-pub-test-{}-{}",
+            "fleetd-main-test-{}-{}",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -602,22 +603,24 @@ mod tests {
             db_path: db_path.clone(),
             ..Default::default()
         };
-        let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
-        let (tx, mut rx) = broadcast::channel::<BroadcastEvent>(8);
-        let state = Arc::new(AppState {
+        let state = AppState {
             config: RwLock::new(cfg.clone()),
             config_path: dir.join("config.toml"),
             latest_snapshot: RwLock::new(None),
-            storage,
+            storage: Arc::new(Storage::open(&db_path, 2, 7).expect("open storage")),
             alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
-            tx,
+            tx: broadcast::Sender::new(8),
+            summary_tx: broadcast::Sender::new(8),
             sse_slots: AppState::new_sse_semaphore(),
             started_at: Instant::now(),
             last_snapshot_req_ms: AtomicU64::new(0),
-        });
+        };
+        (Arc::new(state), dir)
+    }
 
-        let snap = Arc::new(model::HostSnapshot {
-            timestamp: 1_700_000_000_000,
+    fn test_snapshot(timestamp: i64) -> model::HostSnapshot {
+        model::HostSnapshot {
+            timestamp,
             host: model::HostInfo {
                 hostname: "box".into(),
                 os: model::OsKind::Macos,
@@ -668,7 +671,33 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
-        });
+        }
+    }
+
+    #[test]
+    fn demand_gate_handles_idle_slow_pollers_and_large_intervals() {
+        // Idle host: no SSE clients and no snapshot request yet.
+        assert!(!should_collect_net_procs(false, 0, 5_000, 2));
+        // Active SSE subscriber always enables collection.
+        assert!(should_collect_net_procs(true, 0, 5_000, 2));
+
+        // Slow 30s /v1/snapshot poller stays active across the 30s gap (60s window).
+        let req_at_10s = 10_000 + 1;
+        assert!(should_collect_net_procs(false, req_at_10s, 40_000, 2));
+        // Transitions back to idle after 60s without requests.
+        assert!(!should_collect_net_procs(false, req_at_10s, 70_000, 2));
+
+        // Large sampler interval (20s) scales window to 6 * 20s = 120s so baselines form.
+        assert!(should_collect_net_procs(false, req_at_10s, 125_000, 20));
+        assert!(!should_collect_net_procs(false, req_at_10s, 130_000, 20));
+    }
+
+    #[tokio::test]
+    async fn publish_snapshot_updates_latest_before_broadcast() {
+        let (state, dir) = test_state();
+        let mut rx = state.tx.subscribe();
+
+        let snap = Arc::new(test_snapshot(1_700_000_000_000));
 
         // Hold a read lock on latest_snapshot so publish_snapshot blocks at the write lock.
         // If broadcast ran before updating latest_snapshot, rx would receive immediately while
@@ -705,31 +734,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_clients_get_details_once_a_minute_and_while_memory_is_high() {
+        let (state, dir) = test_state();
+        let mut watching = state.tx.subscribe();
+        let mut background = state.summary_tx.subscribe();
+        let minute = 28_333_334 * 60_000;
+
+        for (offset_ms, mem_used_pct, expected) in [
+            (0, 50.0, "snapshot"), // first sample
+            (2_000, 50.0, "summary"),
+            (58_000, 50.0, "summary"),
+            (60_000, 50.0, "snapshot"), // next minute
+            (62_000, 96.0, "snapshot"), // memory high; its alert only fires after a minute
+            (64_000, 50.0, "summary"),
+        ] {
+            let mut snap = test_snapshot(minute + offset_ms);
+            snap.memory.used_pct = mem_used_pct;
+            state
+                .alert_engine
+                .lock()
+                .await
+                .evaluate(&snap, &[], &state.storage);
+            publish_snapshot(&state, Arc::new(snap), Vec::new()).await;
+
+            assert_eq!(
+                background.try_recv().expect("one message per sample").event,
+                expected,
+                "at +{offset_ms} ms"
+            );
+            assert_eq!(watching.try_recv().unwrap().event, "snapshot");
+        }
+
+        // Alerts reach both kinds of client.
+        let event = state
+            .storage
+            .insert_event(
+                minute,
+                model::EventKind::AlertTriggered,
+                model::AlertSeverity::Critical,
+                Some("memory"),
+                "High Memory Pressure",
+                "96%",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        publish_snapshot(&state, Arc::new(test_snapshot(minute + 66_000)), vec![event]).await;
+        assert_eq!(background.try_recv().unwrap().event, "summary");
+        assert_eq!(background.try_recv().unwrap().event, "event");
+        assert_eq!(watching.try_recv().unwrap().event, "snapshot");
+        assert_eq!(watching.try_recv().unwrap().event, "event");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn listener_manager_reconciles_added_and_removed_addresses() {
-        let dir = std::env::temp_dir().join(format!(
-            "fleetd-listen-test-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let db_path = dir.join("test.db");
-        let cfg = AgentConfig {
-            db_path: db_path.clone(),
-            ..Default::default()
-        };
-        let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
-        let (tx, _) = broadcast::channel::<BroadcastEvent>(8);
-        let state = Arc::new(AppState {
-            config: RwLock::new(cfg.clone()),
-            config_path: dir.join("config.toml"),
-            latest_snapshot: RwLock::new(None),
-            storage,
-            alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
-            tx,
-            sse_slots: AppState::new_sse_semaphore(),
-            started_at: Instant::now(),
-            last_snapshot_req_ms: AtomicU64::new(0),
-        });
+        let (state, dir) = test_state();
 
         // Reserve two distinct ephemeral loopback ports simultaneously before releasing both.
         let guard1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -767,30 +829,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_loop_recovers_from_empty_boot_and_transient_bind_failure() {
-        let dir = std::env::temp_dir().join(format!(
-            "fleetd-loop-test-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let db_path = dir.join("test.db");
-        let cfg = AgentConfig {
-            db_path: db_path.clone(),
-            ..Default::default()
-        };
-        let storage = Arc::new(Storage::open(&db_path, 2, 7).expect("open storage"));
-        let (tx, _) = broadcast::channel::<BroadcastEvent>(8);
-        let state = Arc::new(AppState {
-            config: RwLock::new(cfg.clone()),
-            config_path: dir.join("config.toml"),
-            latest_snapshot: RwLock::new(None),
-            storage,
-            alert_engine: Mutex::new(AlertEngine::new(cfg.alerts)),
-            tx,
-            sse_slots: AppState::new_sse_semaphore(),
-            started_at: Instant::now(),
-            last_snapshot_req_ms: AtomicU64::new(0),
-        });
+        let (state, dir) = test_state();
 
         // Hold a busy socket on addr1 to simulate a transient bind failure (e.g. IPv6 DAD).
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

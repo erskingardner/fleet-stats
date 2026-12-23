@@ -321,7 +321,8 @@ pub struct MacosCollector {
     last_nettop_attempt: Option<Instant>,
     last_nettop_sample_at: Option<Instant>,
     prev_nettop: HashMap<u32, (u64, u64)>,
-    cached_nettop_top: Vec<ProcessNetIo>,
+    /// `None` until two samples have been compared.
+    cached_nettop_top: Option<Vec<ProcessNetIo>>,
 }
 
 impl Drop for MacosCollector {
@@ -379,7 +380,7 @@ impl MacosCollector {
             last_nettop_attempt: None,
             last_nettop_sample_at: None,
             prev_nettop: HashMap::new(),
-            cached_nettop_top: Vec::new(),
+            cached_nettop_top: None,
         }
     }
 
@@ -1017,22 +1018,27 @@ impl MacosCollector {
             self.last_nettop_attempt = None;
             self.last_nettop_sample_at = None;
             self.prev_nettop.clear();
-            self.cached_nettop_top.clear();
+            self.cached_nettop_top = None;
             return Vec::new();
         }
 
         let now = Instant::now();
-        if let Some(last) = self.last_nettop_attempt
+        // Someone just opened the list and only a baseline exists: take the second sample right
+        // away instead of leaving the list empty for another interval.
+        let only_baseline =
+            self.last_nettop_sample_at.is_some() && self.cached_nettop_top.is_none();
+        if !only_baseline
+            && let Some(last) = self.last_nettop_attempt
             && now.duration_since(last) < NETTOP_POLL_GATE
         {
-            return self.cached_nettop_top.clone();
+            return self.cached_nettop_top.clone().unwrap_or_default();
         }
         self.last_nettop_attempt = Some(now);
 
         let Some(raw) = run_nettop_once(NETTOP_TIMEOUT) else {
             self.last_nettop_sample_at = None;
             self.prev_nettop.clear();
-            self.cached_nettop_top.clear();
+            self.cached_nettop_top = None;
             return Vec::new();
         };
 
@@ -1040,14 +1046,15 @@ impl MacosCollector {
         let current = parse_nettop_csv(&raw);
         if let Some(prev_at) = self.last_nettop_sample_at {
             let dt_secs = sampled_at.duration_since(prev_at).as_secs_f64();
-            self.cached_nettop_top = compute_nettop_rates(&self.prev_nettop, &current, dt_secs);
+            self.cached_nettop_top =
+                Some(compute_nettop_rates(&self.prev_nettop, &current, dt_secs));
         }
         self.prev_nettop = current
             .into_iter()
             .map(|(pid, (_, bytes_in, bytes_out))| (pid, (bytes_in, bytes_out)))
             .collect();
         self.last_nettop_sample_at = Some(sampled_at);
-        self.cached_nettop_top.clone()
+        self.cached_nettop_top.clone().unwrap_or_default()
     }
 }
 
@@ -1948,6 +1955,22 @@ brandnew.999,999999,999999,
         assert!(idle_again.snapshot.network.top_processes.is_empty());
         assert!(col.last_nettop_attempt.is_none());
         assert!(col.prev_nettop.is_empty());
+    }
+
+    #[test]
+    fn first_network_rates_arrive_on_the_second_tick() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut col = MacosCollector::new();
+        let _ = col.collect(true);
+        assert!(col.cached_nettop_top.is_none(), "one sample is only a baseline");
+
+        let _ = col.collect(true);
+        assert!(col.cached_nettop_top.is_some());
+
+        // From then on nettop keeps its slower cadence.
+        let last_attempt = col.last_nettop_attempt;
+        let _ = col.collect(true);
+        assert_eq!(col.last_nettop_attempt, last_attempt);
     }
 
     #[test]

@@ -85,11 +85,81 @@ private func sampleSnapshotJSON(timestamp: Int64 = 1_732_520_000_000, cpuTotalPc
     """
 }
 
+private func snapshotMessage(timestamp: Int64) -> String {
+    "{\"type\":\"snapshot\",\"data\":\(sampleSnapshotJSON(timestamp: timestamp))}"
+}
+
+private func summaryMessage(timestamp: Int64) -> String {
+    """
+    {"type":"summary","data":{"point":{"timestamp":\(timestamp),"cpu_pct":95.0,"cpu_max_pct":95.0,"mem_used_pct":97.0,"mem_max_pct":97.0,"mem_pressure_pct":90.0,"swap_used_pct":0.0,"disk_primary_pct":61.5,"disk_read_bps":1,"disk_write_bps":2,"net_up_bps":3,"net_down_bps":4,"top_cpu_proc":null,"top_mem_proc":null},"pressure_level":"critical","active_alerts":[{"id":"memory","metric":"memory","severity":"critical","title":"High Memory Pressure","detail":"97%","value":97.0,"threshold":92.0,"triggered_at":3000,"top_process":null}]}}
+    """
+}
+
 private func makeSampleSnapshot(timestamp: Int64 = 1_732_520_000_000, cpuTotalPct: Double = 42.5) throws -> HostSnapshot {
     try FleetJSON.makeDecoder().decode(
         HostSnapshot.self,
         from: Data(sampleSnapshotJSON(timestamp: timestamp, cpuTotalPct: cpuTotalPct).utf8)
     )
+}
+
+/// Minimal loopback HTTP server that answers each request with whatever `respond` returns.
+private final class LoopbackServer: @unchecked Sendable {
+    let port: Int
+    private let lock = NSLock()
+    private var received: [String] = []
+    private var isStopped = false
+
+    var requests: [String] { lock.withLock { received } }
+
+    init(respond: @escaping @Sendable (String) -> String) throws {
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        try #require(listenFD >= 0)
+        // Wake up regularly so `stop` takes effect without a connection.
+        var timeout = timeval(tv_sec: 0, tv_usec: 50_000)
+        Darwin.setsockopt(listenFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let isListening = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, addrLen) == 0
+                    && Darwin.listen(listenFD, 8) == 0
+                    && Darwin.getsockname(listenFD, $0, &addrLen) == 0
+            }
+        }
+        try #require(isListening)
+        port = Int(UInt16(bigEndian: addr.sin_port))
+
+        Thread.detachNewThread { [self] in
+            while !lock.withLock({ isStopped }) {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                guard clientFD >= 0 else { continue }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                let n = Darwin.read(clientFD, &buf, buf.count)
+                let request = String(decoding: buf.prefix(max(n, 0)), as: UTF8.self)
+                lock.withLock { received.append(request) }
+                respond(request).withCString { _ = Darwin.write(clientFD, $0, strlen($0)) }
+                Darwin.close(clientFD)
+            }
+            Darwin.close(listenFD)
+        }
+    }
+
+    func stop() {
+        lock.withLock { isStopped = true }
+    }
+
+    static func response(status: String = "200 OK", contentType: String = "application/json", body: String = "") -> String {
+        "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+    }
+
+    static func eventStream(_ messages: [String]) -> String {
+        let frames = messages.map { "data: \($0.replacingOccurrences(of: "\n", with: ""))\n\n" }
+        return response(contentType: "text/event-stream", body: frames.joined())
+    }
 }
 
 @Test func decodeFleetdSnapshotJSON() throws {
@@ -246,89 +316,15 @@ private func makeSampleSnapshot(timestamp: Int64 = 1_732_520_000_000, cpuTotalPc
 }
 
 @Test @MainActor func streamReloadsTokenAfterUnauthorizedAndRecovers() async throws {
-    // Minimal loopback HTTP server: returns 401 until the client sends `Bearer recovered-tok`,
-    // then serves a single valid SSE snapshot frame.
-    let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-    #expect(listenFD >= 0)
-    var yes: Int32 = 1
-    Darwin.setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-    var timeout = timeval(tv_sec: 3, tv_usec: 0)
-    Darwin.setsockopt(listenFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = 0
-    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    let bindRC = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+    // Returns 401 until the client sends `Bearer recovered-tok`, then serves one snapshot.
+    let server = try LoopbackServer { request in
+        guard request.contains("Authorization: Bearer recovered-tok") else {
+            return LoopbackServer.response(status: "401 Unauthorized")
         }
-    }
-    #expect(bindRC == 0)
-    #expect(Darwin.listen(listenFD, 8) == 0)
-
-    var boundAddr = sockaddr_in()
-    var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-    _ = withUnsafeMutablePointer(to: &boundAddr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            Darwin.getsockname(listenFD, $0, &addrLen)
+        guard request.hasPrefix("GET /v1/stream?") else {
+            return LoopbackServer.response(status: "404 Not Found")
         }
-    }
-    let port = Int(UInt16(bigEndian: boundAddr.sin_port))
-    let snapshotLine = sampleSnapshotJSON().replacingOccurrences(of: "\n", with: "")
-
-    final class SocketGuard: @unchecked Sendable {
-        private let lock = NSLock()
-        private var fd: Int32
-        init(_ fd: Int32) { self.fd = fd }
-        func closeOnce() {
-            lock.lock()
-            let current = fd
-            fd = -1
-            lock.unlock()
-            if current >= 0 {
-                Darwin.shutdown(current, SHUT_RDWR)
-                Darwin.close(current)
-            }
-        }
-    }
-
-    let socketGuard = SocketGuard(listenFD)
-    let serverTask = Task.detached {
-        defer { socketGuard.closeOnce() }
-        var servedAuthorizedStream = false
-        for _ in 0..<8 {
-            var clientAddr = sockaddr_in()
-            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.accept(listenFD, $0, &clientLen)
-                }
-            }
-            guard clientFD >= 0 else { break }
-
-            var buf = [UInt8](repeating: 0, count: 4096)
-            let n = Darwin.read(clientFD, &buf, buf.count)
-            let req = n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self) : ""
-            let isAuthorized = req.contains("Authorization: Bearer recovered-tok")
-
-            let response: String
-            if !isAuthorized {
-                response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            } else if req.hasPrefix("GET /v1/stream ") {
-                servedAuthorizedStream = true
-                let body = "event: snapshot\ndata: {\"type\":\"snapshot\",\"data\":\(snapshotLine)}\n\n"
-                response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-            } else {
-                response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            }
-            response.withCString { ptr in
-                _ = Darwin.write(clientFD, ptr, strlen(ptr))
-            }
-            Darwin.close(clientFD)
-            if servedAuthorizedStream { break }
-        }
+        return LoopbackServer.eventStream([snapshotMessage(timestamp: 1_000)])
     }
 
     final class TokenBox: @unchecked Sendable {
@@ -354,14 +350,13 @@ private func makeSampleSnapshot(timestamp: Int64 = 1_732_520_000_000, cpuTotalPc
         tokenLoader: { id in tokens.load(id) },
         unauthorizedRetryDelay: .milliseconds(30)
     )
-    let host = FleetHostConfig(name: "auth-host", address: "127.0.0.1", port: port, isLocal: false, enabled: true)
+    let host = FleetHostConfig(name: "auth-host", address: "127.0.0.1", port: server.port, isLocal: false, enabled: true)
     store.hosts = [host]
     store.states = [host.id: HostRuntimeState()]
     store.startAllStreams()
     defer {
         store.stopAllStreams()
-        socketGuard.closeOnce()
-        serverTask.cancel()
+        server.stop()
     }
 
     let deadline = ContinuousClock.now + .seconds(3)
@@ -375,6 +370,141 @@ private func makeSampleSnapshot(timestamp: Int64 = 1_732_520_000_000, cpuTotalPc
     #expect(tokens.callCount >= 2)
     #expect(store.states[host.id]?.snapshot?.host.hostname == "linux-tower")
     #expect(store.states[host.id]?.livePoints.count == 1)
+}
+
+@Test @MainActor func onlyTheOpenHostFetchesFullSnapshots() async throws {
+    // An agent under load streams full snapshots, but it stops measuring each app's traffic when
+    // nobody has asked for one lately. So the open host has to be asked even then.
+    let openServer = try LoopbackServer { request in
+        if request.hasPrefix("GET /v1/stream?detail=summary ") {
+            return LoopbackServer.eventStream([snapshotMessage(timestamp: 1_000)])
+        }
+        if request.hasPrefix("GET /v1/snapshot ") {
+            return LoopbackServer.response(body: sampleSnapshotJSON(timestamp: 3_000))
+        }
+        return LoopbackServer.response(status: "404 Not Found")
+    }
+    let backgroundServer = try LoopbackServer { request in
+        guard request.hasPrefix("GET /v1/stream?detail=summary ") else {
+            return LoopbackServer.response(status: "404 Not Found")
+        }
+        return LoopbackServer.eventStream([snapshotMessage(timestamp: 1_000), summaryMessage(timestamp: 3_000)])
+    }
+
+    let store = FleetStore(
+        loadSavedData: false,
+        tokenLoader: { _ in nil },
+        unauthorizedRetryDelay: .milliseconds(20)
+    )
+    let openHost = FleetHostConfig(name: "open", address: "127.0.0.1", port: openServer.port)
+    let backgroundHost = FleetHostConfig(name: "background", address: "127.0.0.1", port: backgroundServer.port)
+    store.hosts = [openHost, backgroundHost]
+    store.selectedHostID = openHost.id
+    store.isShowingDetails = true
+    store.startAllStreams()
+    defer {
+        store.stopAllStreams()
+        openServer.stop()
+        backgroundServer.stop()
+    }
+
+    let open = try #require(store.states[openHost.id])
+    let background = try #require(store.states[backgroundHost.id])
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline,
+          open.snapshot?.timestamp != 3_000 || background.summary?.point.timestamp != 3_000 {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+
+    #expect(open.snapshot?.timestamp == 3_000)
+
+    // A summary updates the live values and alerts, and keeps the last details received.
+    #expect(background.summary?.point.cpuPct == 95)
+    #expect(background.summary?.pressureLevel == .critical)
+    #expect(background.activeAlerts.map(\.id) == ["memory"])
+    #expect(background.livePoints.map(\.timestamp) == [1_000, 3_000])
+    #expect(background.snapshot?.timestamp == 1_000)
+    // Asking for full snapshots makes an agent scan every app's network traffic.
+    #expect(!backgroundServer.requests.contains { $0.hasPrefix("GET /v1/snapshot ") })
+}
+
+@Test @MainActor func alertsArriveWhileTheOpenHostIsSlowToSendDetails() async throws {
+    let detailsReady = DispatchSemaphore(value: 0)
+    let server = try LoopbackServer { request in
+        if request.hasPrefix("GET /v1/stream?") {
+            return LoopbackServer.eventStream([
+                summaryMessage(timestamp: 3_000),
+                """
+                {"type":"event","data":{"id":7,"timestamp":3000,"kind":"alert_triggered","severity":"critical","title":"High Memory Pressure","detail":"97%","metric":"memory"}}
+                """,
+            ])
+        }
+        if request.hasPrefix("GET /v1/snapshot ") {
+            detailsReady.wait()
+            return LoopbackServer.response(body: sampleSnapshotJSON(timestamp: 3_000))
+        }
+        return LoopbackServer.response(status: "404 Not Found")
+    }
+
+    let store = FleetStore(
+        loadSavedData: false,
+        tokenLoader: { _ in nil },
+        unauthorizedRetryDelay: .milliseconds(20)
+    )
+    let host = FleetHostConfig(name: "slow", address: "127.0.0.1", port: server.port)
+    store.hosts = [host]
+    store.selectedHostID = host.id
+    store.isShowingDetails = true
+    store.startAllStreams()
+    defer {
+        store.stopAllStreams()
+        server.stop()
+        detailsReady.signal()
+    }
+
+    let state = try #require(store.states[host.id])
+    var deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline, state.events.isEmpty {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(state.events.map(\.id) == [7])
+    #expect(state.snapshot == nil)
+
+    detailsReady.signal()
+    deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline, state.snapshot == nil {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(state.snapshot?.timestamp == 3_000)
+}
+
+@Test @MainActor func refreshingDetailsSkipsLateRepliesAndPausedHosts() async throws {
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: sampleSnapshotJSON(timestamp: 1_000)) }
+    defer { server.stop() }
+    let store = FleetStore(
+        loadSavedData: false,
+        tokenLoader: { _ in nil },
+        unauthorizedRetryDelay: .milliseconds(20)
+    )
+    var host = FleetHostConfig(name: "box", address: "127.0.0.1", port: server.port)
+    store.hosts = [host]
+    let state = HostRuntimeState()
+    store.states = [host.id: state]
+
+    // The stream has already delivered something newer than this reply.
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 3_000)), for: host)
+    store.refreshSnapshot(for: host.id)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline, state.isRefreshingSnapshot {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(server.requests.count == 1)
+    #expect(state.snapshot?.timestamp == 3_000)
+
+    host.enabled = false
+    store.hosts = [host]
+    store.refreshSnapshot(for: host.id)
+    #expect(!state.isRefreshingSnapshot)
 }
 
 @Test @MainActor func hostRuntimeStateSkipsNotificationsWhenSummaryFieldsAreUnchanged() throws {

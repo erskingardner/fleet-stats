@@ -59,6 +59,15 @@ impl AlertEngine {
         self.config = config;
     }
 
+    /// True while CPU or memory is over its alert threshold, including before the alert fires.
+    pub fn is_cpu_or_memory_high(&self) -> bool {
+        ["cpu", "memory"].iter().any(|id| {
+            self.trackers
+                .get(*id)
+                .is_some_and(|t| t.breach_since_ms.is_some())
+        })
+    }
+
     /// Evaluate sustained thresholds on a new snapshot plus any immediate OOM events.
     /// Returns `(active_alerts, newly_emitted_events)`.
     pub fn evaluate(

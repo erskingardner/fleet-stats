@@ -252,6 +252,19 @@ public struct HistoryPoint: Codable, Sendable, Identifiable {
     }
 }
 
+/// The part of a snapshot the app needs while nobody has this host's details open.
+public struct HostSummary: Codable, Sendable {
+    public let point: HistoryPoint
+    public let pressureLevel: PressureLevel
+    public let activeAlerts: [ActiveAlert]
+
+    public init(from snapshot: HostSnapshot) {
+        self.point = HistoryPoint(from: snapshot)
+        self.pressureLevel = snapshot.memory.pressureLevel
+        self.activeAlerts = snapshot.activeAlerts
+    }
+}
+
 public struct FleetEvent: Codable, Sendable, Identifiable, Equatable {
     public let id: Int64
     public let timestamp: Int64
@@ -349,6 +362,7 @@ public struct AlertConfig: Codable, Sendable, Equatable {
 
 public enum StreamMessage: Sendable {
     case snapshot(HostSnapshot)
+    case summary(HostSummary)
     case event(FleetEvent)
 }
 
@@ -364,6 +378,8 @@ extension StreamMessage: Decodable {
         switch type {
         case "snapshot":
             self = .snapshot(try container.decode(HostSnapshot.self, forKey: .data))
+        case "summary":
+            self = .summary(try container.decode(HostSummary.self, forKey: .data))
         case "event":
             self = .event(try container.decode(FleetEvent.self, forKey: .data))
         default:

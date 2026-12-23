@@ -49,6 +49,7 @@ struct PopoverRootView: View {
         .background(keyboardShortcuts)
         .onChange(of: store.selectedHostID) { _, newID in
             guard let id = newID else { return }
+            store.refreshSnapshot(for: id)
             Task {
                 await store.refreshHistory(for: id, window: store.selectedWindow)
                 await store.refreshEvents(for: id)
