@@ -45,7 +45,9 @@ public final class HostRuntimeState {
     @ObservationIgnored var loadedWindow: HistoryWindow?
     @ObservationIgnored var watchdog: Task<Void, Never>?
     @ObservationIgnored var generation: UInt64 = 0
-    @ObservationIgnored var lastSample: ContinuousClock.Instant?
+    // Machine sleep is not evidence that a remote agent stopped reporting.
+    // Use the same awake-time clock for reconnects and outage notifications.
+    @ObservationIgnored var lastSample: SuspendingClock.Instant?
     @ObservationIgnored var lastStreamTimestamp: Int64?
     @ObservationIgnored var previousFrameTimestamp: Int64?
     @ObservationIgnored var sampleInterval: Int? = 2
@@ -96,7 +98,7 @@ public final class HostRuntimeState {
         return Duration.milliseconds(point.timestamp) - .milliseconds(snapshot.timestamp) > sampleTimeout
     }
 
-    func sampleDeadline(since connectionStart: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+    func sampleDeadline(since connectionStart: SuspendingClock.Instant) -> SuspendingClock.Instant? {
         // Old agents do not advertise cadence. Wait for a measured interval
         // before treating silence between samples as a failed sampler.
         guard let sampleTimeout else {
@@ -755,14 +757,14 @@ public final class FleetStore {
 
     /// Keepalives, alerts, and a replayed initial snapshot do not advance sample time.
     private func watchSamples(state: HostRuntimeState) {
-        let start = ContinuousClock.now
+        let start = SuspendingClock.now
         state.watchdog?.cancel()
         state.watchdog = Task { [weak state] in
             while !Task.isCancelled, let state, let deadline = state.sampleDeadline(since: start) {
-                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                do { try await Task.sleep(until: deadline, clock: .suspending) }
                 catch { return }
                 guard !Task.isCancelled else { return }
-                if let current = state.sampleDeadline(since: start), ContinuousClock.now >= current {
+                if let current = state.sampleDeadline(since: start), SuspendingClock.now >= current {
                     // Return to the ordinary retry loop, preserving its backoff
                     // until a genuinely new sample has arrived.
                     state.streamAttempt?.cancel()
@@ -829,13 +831,11 @@ public final class FleetStore {
 
     private func markDisconnected(host: FleetHostConfig, reason: String) {
         guard let state = states[host.id] else { return }
-        let wasOnlineBefore = state.lastSeenAt != nil
         state.status = .offline(reason)
 
         if !host.isLocal,
-           wasOnlineBefore,
-           let lastSeen = state.lastSeenAt,
-           Date().timeIntervalSince(lastSeen) >= 25,
+           let lastSample = state.lastSample,
+           SuspendingClock.now - lastSample >= .seconds(25),
            !offlineNotified.contains(host.id) {
             offlineNotified.insert(host.id)
             onNotification?(FleetNotificationPayload(

@@ -811,7 +811,7 @@ private final class LoopbackServer: @unchecked Sendable {
 
 @Test @MainActor func onlyNewSamplesAdvanceTheCadenceDeadline() throws {
     let (store, host, state) = testStore(port: 9470)
-    let start = ContinuousClock.now
+    let start = SuspendingClock.now
     let snapshot = try makeSampleSnapshot(timestamp: 5_000)
     store.handleStreamMessage(.snapshot(snapshot), for: host)
     let first = try #require(state.lastSample)
@@ -827,22 +827,54 @@ private final class LoopbackServer: @unchecked Sendable {
     #expect(try #require(state.lastSample) > first)
 }
 
-@Test @MainActor func legacyHealthAllowsSlowSamplesAndLearnsTheirCadence() async throws {
-    let health = """
-    {"status":"ok","version":"0.1.25","hostname":"test","os":"linux","os_version":"test",
+private func sampleHealthJSON(status: String) -> String {
+    """
+    {"status":"\(status)","version":"0.1.25","hostname":"test","os":"linux","os_version":"test",
     "arch":"arm64","uptime_secs":120,"boot_id":"abc-123","cpu_model":"test","cpu_cores":4,
     "memory_total_bytes":1024}
     """
+}
+
+@Test @MainActor func criticalDisconnectsRequireAwakeTimeAndNotifyOncePerOutage() async throws {
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: sampleHealthJSON(status: "stale")) }
+    defer { server.stop() }
+    let (store, host, state) = testStore(port: server.port)
+    let (notices, sink) = AsyncStream<String>.makeStream()
+    store.onNotification = { sink.yield($0.title) }
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
+    let received = try #require(state.lastSample)
+    // A minute passed on the wall clock while the Mac slept.
+    state.lastSeenAt = Date(timeIntervalSinceNow: -60)
+    await store.refreshHealth(for: host.id)
+    #expect(!state.status.isOnline)
+    #expect(state.lastSample == received)
+
+    // A new sample ends the first outage. Only the next one lasts long
+    // enough while awake, even if the wall clock moves backwards.
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 3_000)), for: host)
+    state.lastSeenAt = Date(timeIntervalSinceNow: 60)
+    state.lastSample = .now - .seconds(26)
+    store.onNotification = { sink.yield("awake " + $0.title) }
+    await store.refreshHealth(for: host.id)
+    await store.refreshHealth(for: host.id)
+    sink.finish()
+    var titles: [String] = []
+    for await title in notices { titles.append(title) }
+    #expect(titles == ["awake test Unreachable"])
+}
+
+@Test @MainActor func legacyHealthAllowsSlowSamplesAndLearnsTheirCadence() async throws {
+    let health = sampleHealthJSON(status: "ok")
     let server = try LoopbackServer { _ in LoopbackServer.response(body: health) }
     defer { server.stop() }
     let (store, host, state) = testStore(port: server.port)
-    let start = ContinuousClock.now
+    let start = SuspendingClock.now
     store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
     await store.refreshHealth(for: host.id)
     #expect(state.agentVersion == "0.1.25")
     #expect(state.sampleDeadline(since: start) == nil)
     state.cancelRequests()
-    let reconnect = ContinuousClock.now
+    let reconnect = SuspendingClock.now
     #expect(state.sampleDeadline(since: reconnect) == reconnect + .seconds(10))
     store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
     #expect(state.sampleDeadline(since: reconnect) == nil)
