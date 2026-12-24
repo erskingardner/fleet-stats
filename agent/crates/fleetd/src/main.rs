@@ -1279,6 +1279,53 @@ mod tests {
     }
 
     #[test]
+    fn a_new_critical_episode_bypasses_a_resolved_warnings_cooldown() {
+        use model::AlertSeverity::{Critical, Info, Warning};
+        use model::EventKind::{AlertResolved, AlertTriggered};
+
+        // Exercise both an already committed warning and one awaiting a retry.
+        for delay_flush in [false, true] {
+            let (state, dir) = test_state();
+            let mut engine = AlertEngine::new(AlertConfig::default());
+            let mut emitted = Vec::new();
+            for (seconds, used) in [
+                (0, 86.),
+                (60, 86.),
+                (62, 50.),
+                (120, 95.),
+                (180, 95.),
+                (182, 50.),
+                (184, 95.),
+                (244, 95.),
+            ] {
+                let mut s = test_snapshot(seconds * 1000);
+                s.memory.used_pct = used;
+                engine.evaluate(&s, &[], &state.storage);
+                if !delay_flush || seconds == 244 {
+                    emitted.extend(engine.flush_events(&state.storage, "box").unwrap());
+                }
+            }
+            // The higher severity is delivered immediately, then an equal
+            // re-entry stays on cooldown even when all events flush together.
+            assert_eq!(
+                emitted
+                    .iter()
+                    .map(|e| (e.timestamp, e.kind, e.severity))
+                    .collect::<Vec<_>>(),
+                [
+                    (60_000, AlertTriggered, Warning),
+                    (62_000, AlertResolved, Info),
+                    (180_000, AlertTriggered, Critical),
+                    (182_000, AlertResolved, Info),
+                ],
+                "delay_flush={delay_flush}"
+            );
+            assert_eq!(state.storage.query_events(10).unwrap().len(), 4);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn incident_retry_commits_event_and_history_once_even_after_recovery() {
         let (state, dir) = test_state();
         state

@@ -12,7 +12,7 @@ use tracing::{info, warn};
 struct RuleTracker {
     breach_since_ms: Option<i64>,
     active_severity: Option<AlertSeverity>,
-    last_notified_ms: Option<i64>,
+    last_notification: Option<(i64, AlertSeverity)>,
     triggered_at_ms: i64,
     announced: bool,
 }
@@ -215,7 +215,7 @@ impl AlertEngine {
             if let Some(key) = pending.rule
                 && let Some(tracker) = self.trackers.get_mut(&key)
             {
-                tracker.last_notified_ms = Some(ev.timestamp);
+                tracker.last_notification = Some((ev.timestamp, ev.severity));
             }
             emitted.push(ev);
         }
@@ -262,15 +262,26 @@ impl AlertEngine {
                     if now_ms - since >= duration_ms {
                         let escalated = tracker.active_severity.is_some_and(|prev| sev > prev);
                         let first = tracker.active_severity.is_none();
-                        let due = tracker
-                            .last_notified_ms
-                            .is_none_or(|last| now_ms.saturating_sub(last) >= cooldown_ms)
-                            && !self.pending.iter().any(|e| e.rule.as_deref() == Some(id));
+                        // Resolution ends the episode, not its cooldown. A more
+                        // severe incident must still be announced, even while
+                        // an earlier warning is waiting for storage to recover.
+                        let due = !tracker.announced
+                            && match self
+                                .pending
+                                .iter()
+                                .rev()
+                                .find(|e| e.rule.as_deref() == Some(id))
+                            {
+                                Some(pending) => sev > pending.event.severity,
+                                None => tracker.last_notification.is_none_or(|(last, previous)| {
+                                    sev > previous || now_ms.saturating_sub(last) >= cooldown_ms
+                                }),
+                            };
                         if first {
                             tracker.triggered_at_ms = now_ms;
                         }
                         tracker.active_severity = Some(sev);
-                        if escalated || (!tracker.announced && due) {
+                        if escalated || due {
                             tracker.announced = true;
                             let detail = format!(
                                 "{title} at {:.1}% (threshold {:.0}%){}",
