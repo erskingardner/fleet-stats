@@ -48,6 +48,12 @@ jobs:
       - name: Test FleetKit
         run: swift test --package-path apple/Packages/FleetKit
 
+      - name: Test asynchronous app shutdown
+        run: |
+          swiftc -swift-version 6 apple/Apps/FleetStatsMac/App/AppTermination.swift \
+            scripts/tests/AppTerminationTest.swift -o "$RUNNER_TEMP/test-quit"
+          "$RUNNER_TEMP/test-quit"
+
       - name: Install Intel helper target
         run: rustup target add x86_64-apple-darwin
 

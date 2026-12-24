@@ -265,7 +265,7 @@ final class AppUpdater {
             let targetAppURL = Bundle.main.bundleURL
             try launchSwapScript(stagedApp: stagedApp, targetApp: targetAppURL, workDir: workDir)
 
-            NSApp.terminate(nil)
+            requestAppTermination()
         } catch {
             try? fm.removeItem(at: workDir)
             phase = .failed(error.localizedDescription)

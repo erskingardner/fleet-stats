@@ -101,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Task { await self?.updater.checkForUpdates(userInitiated: true) }
             },
             onQuit: {
-                NSApp.terminate(nil)
+                requestAppTermination()
             }
         )
 
