@@ -47,7 +47,9 @@ public final class HostRuntimeState {
     @ObservationIgnored var generation: UInt64 = 0
     @ObservationIgnored var lastSample: ContinuousClock.Instant?
     @ObservationIgnored var lastStreamTimestamp: Int64?
-    @ObservationIgnored var sampleInterval = 2
+    @ObservationIgnored var previousFrameTimestamp: Int64?
+    @ObservationIgnored var sampleInterval: Int? = 2
+    @ObservationIgnored var observedInterval: Int?
     @ObservationIgnored var eventHighWater: Int64?
     @ObservationIgnored var eventsSeeded = false
     @ObservationIgnored var liveLimit = 240
@@ -57,6 +59,7 @@ public final class HostRuntimeState {
         generation &+= 1
         streamAttempt?.cancel()
         streamAttempt = nil
+        previousFrameTimestamp = nil
         loadedWindow = nil
         detailRequest?.cancel()
         detailRequest = nil
@@ -81,11 +84,17 @@ public final class HostRuntimeState {
         historyRequests.removeAll()
     }
 
-    func sampleDeadline(since connectionStart: ContinuousClock.Instant) -> ContinuousClock.Instant {
-        max(connectionStart, lastSample ?? connectionStart) + .seconds(max(10, sampleInterval * 3))
+    func sampleDeadline(since connectionStart: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+        // Old agents do not advertise cadence. Wait for a measured interval
+        // before treating silence between samples as a failed sampler.
+        guard let interval = sampleInterval ?? observedInterval else {
+            // Still bound the wait for the first frame on a new connection.
+            return previousFrameTimestamp == nil ? connectionStart + .seconds(10) : nil
+        }
+        return max(connectionStart, lastSample ?? connectionStart) + .seconds(max(10, interval * 3))
     }
 
-    func beginBoot() {
+    func resetSampleTimeline() {
         detailRequest?.cancel()
         detailRequest = nil
         historyRequests.values.forEach { $0.cancel() }
@@ -93,6 +102,8 @@ public final class HostRuntimeState {
         recentWindows.removeAll()
         loadedWindow = nil
         lastStreamTimestamp = nil
+        previousFrameTimestamp = nil
+        observedInterval = nil
         lastSample = nil
         livePoints = []
         streamedLivePoints = []
@@ -467,7 +478,7 @@ public final class FleetStore {
               let health = try? await client.fetchHealth(host: host, token: tokenLoader(hostID) ?? ""),
               !Task.isCancelled, state.generation == generation else { return }
         state.agentVersion = health.version
-        state.sampleInterval = Int(min(86_400, max(1, health.sampleIntervalSecs ?? 2)))
+        state.sampleInterval = health.sampleIntervalSecs.map { Int(min(86_400, max(1, $0))) }
         if health.status == "stale", lastSample == state.lastSample {
             markDisconnected(host: host, reason: "Agent is reachable but its samples are stale.")
         }
@@ -505,7 +516,7 @@ public final class FleetStore {
         }
         viewing = (host, mode)
         state.liveLimit = 240
-        if state.snapshot != nil { refreshSnapshot(for: host.id) }
+        if state.summary != nil { refreshSnapshot(for: host.id) }
     }
 
     public func refreshSnapshot(for hostID: UUID) {
@@ -733,13 +744,13 @@ public final class FleetStore {
     /// Keepalives, alerts, and a replayed initial snapshot do not advance sample time.
     private func watchSamples(state: HostRuntimeState) {
         let start = ContinuousClock.now
+        state.watchdog?.cancel()
         state.watchdog = Task { [weak state] in
-            while !Task.isCancelled, let state {
-                let deadline = state.sampleDeadline(since: start)
+            while !Task.isCancelled, let state, let deadline = state.sampleDeadline(since: start) {
                 do { try await Task.sleep(until: deadline, clock: .continuous) }
                 catch { return }
                 guard !Task.isCancelled else { return }
-                if ContinuousClock.now >= state.sampleDeadline(since: start) {
+                if let current = state.sampleDeadline(since: start), ContinuousClock.now >= current {
                     // Return to the ordinary retry loop, preserving its backoff
                     // until a genuinely new sample has arrived.
                     state.streamAttempt?.cancel()
@@ -765,18 +776,37 @@ public final class FleetStore {
         switch msg {
         case .snapshot(let snap):
             if let boot = state.snapshot?.host.bootId, boot != snap.host.bootId {
-                state.beginBoot()
+                state.resetSampleTimeline()
             }
-            if snap.timestamp > (state.snapshot?.timestamp ?? .min) { state.snapshot = snap }
             point = HistoryPoint(from: snap)
         case .summary(let summary):
-            if summary.point.timestamp > (state.summary?.point.timestamp ?? .min) { state.summary = summary }
             point = summary.point
         case .event(let event):
             mergeEvents([event], state: state, host: host, fromStream: true)
             return
         }
-        guard point.timestamp > (state.lastStreamTimestamp ?? .min) else { return }
+
+        let previous = state.previousFrameTimestamp
+        state.previousFrameTimestamp = point.timestamp
+        if let latest = state.lastStreamTimestamp, point.timestamp <= latest {
+            // A replay cannot restore liveness. Two advancing frames below
+            // the old watermark on one stream confirm a backward clock step.
+            guard point.timestamp < latest, let previous, previous < point.timestamp else { return }
+            state.resetSampleTimeline()
+            state.previousFrameTimestamp = point.timestamp
+        }
+        if state.observedInterval == nil, let previous, previous < point.timestamp {
+            let seconds = (Double(point.timestamp) - Double(previous)) / 1_000
+            state.observedInterval = Int(min(86_400, max(1, seconds.rounded(.up))))
+            if state.sampleInterval == nil, state.streamAttempt != nil {
+                watchSamples(state: state)
+            }
+        }
+        if case .snapshot(let snap) = msg, snap.timestamp > (state.snapshot?.timestamp ?? .min) {
+            state.snapshot = snap
+        } else if case .summary(let summary) = msg, point.timestamp > (state.summary?.point.timestamp ?? .min) {
+            state.summary = summary
+        }
         state.lastStreamTimestamp = point.timestamp
         state.lastSample = .now
         state.appendLivePoint(point, maxCount: state.liveLimit)

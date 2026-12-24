@@ -803,6 +803,47 @@ private final class LoopbackServer: @unchecked Sendable {
     #expect(try #require(state.lastSample) > first)
 }
 
+@Test @MainActor func legacyHealthAllowsSlowSamplesAndLearnsTheirCadence() async throws {
+    let health = """
+    {"status":"ok","version":"0.1.25","hostname":"test","os":"linux","os_version":"test",
+    "arch":"arm64","uptime_secs":120,"boot_id":"abc-123","cpu_model":"test","cpu_cores":4,
+    "memory_total_bytes":1024}
+    """
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: health) }
+    defer { server.stop() }
+    let (store, host, state) = testStore(port: server.port)
+    let start = ContinuousClock.now
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
+    await store.refreshHealth(for: host.id)
+    #expect(state.agentVersion == "0.1.25")
+    #expect(state.sampleDeadline(since: start) == nil)
+    state.cancelRequests()
+    let reconnect = ContinuousClock.now
+    #expect(state.sampleDeadline(since: reconnect) == reconnect + .seconds(10))
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
+    #expect(state.sampleDeadline(since: reconnect) == nil)
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 31_000)), for: host)
+    let second = try #require(state.lastSample)
+    #expect(state.sampleDeadline(since: start) == second + .seconds(90))
+}
+
+@Test @MainActor func clockCorrectionNeedsAdvancingSamplesBeforeResettingCharts() throws {
+    let (store, host, state) = testStore(port: 9470)
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 900_000)), for: host)
+    let original = try #require(state.lastSample)
+    let earlier = try makeSampleSnapshot(timestamp: 1_000)
+    store.handleStreamMessage(.snapshot(earlier), for: host)
+    store.handleStreamMessage(.snapshot(earlier), for: host)
+    #expect(state.lastSample == original)
+    #expect(state.livePoints.map(\.timestamp) == [900_000])
+    let corrected = try FleetJSON.makeDecoder().decode(StreamMessage.self, from: Data(summaryMessage(timestamp: 3_000).utf8))
+    store.handleStreamMessage(corrected, for: host)
+    #expect(try #require(state.lastSample) > original)
+    #expect(state.summary?.point.timestamp == 3_000)
+    #expect(state.livePoints.map(\.timestamp) == [3_000])
+    #expect(state.snapshot?.timestamp != 900_000)
+}
+
 @Test @MainActor func anOvertakingStreamEventDoesNotSilenceMissedAlerts() async throws {
     let response = #"{"events":[{"id":9,"timestamp":9000,"kind":"alert_triggered","severity":"warning","title":"missed","detail":"CPU"}]}"#
     let server = try LoopbackServer { _ in LoopbackServer.response(body: response) }
