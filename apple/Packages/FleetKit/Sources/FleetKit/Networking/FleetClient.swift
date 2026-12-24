@@ -92,8 +92,11 @@ public final class FleetClient: Sendable {
         token: String = "",
         limit: Int = 60
     ) async throws -> [FleetEvent] {
-        let resp: EventsResponse = try await get(path: "/v1/events?limit=\(limit)", host: host, token: token)
-        return resp.events
+        try await fetchEventPage(host: host, token: token, limit: limit).events
+    }
+
+    func fetchEventPage(host: FleetHostConfig, token: String, limit: Int) async throws -> EventsResponse {
+        try await get(path: "/v1/events?limit=\(limit)", host: host, token: token)
     }
 
     public func fetchAlertConfig(host: FleetHostConfig, token: String = "") async throws -> AlertConfig {

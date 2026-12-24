@@ -52,6 +52,7 @@ public final class HostRuntimeState {
     @ObservationIgnored var previousFrameTimestamp: Int64?
     @ObservationIgnored var sampleInterval: Int? = 2
     @ObservationIgnored var observedInterval: Int?
+    @ObservationIgnored var eventStoreId: String?
     @ObservationIgnored var eventHighWater: Int64?
     @ObservationIgnored var eventsSeeded = false
     @ObservationIgnored var liveLimit = 240
@@ -603,10 +604,13 @@ public final class FleetStore {
             defer { if state.generation == generation { state.eventRequest = nil } }
             await loading.enter()
             defer { loading.leave() }
-            guard !Task.isCancelled, let fetched = try? await client.fetchEvents(
+            let previousStore = state.eventStoreId
+            guard !Task.isCancelled, let fetched = try? await client.fetchEventPage(
                 host: host, token: tokenLoader(hostID) ?? "", limit: 80
             ), !Task.isCancelled, state.generation == generation, hosts.contains(host) else { return }
-            mergeEvents(fetched, state: state, host: host, fromStream: false)
+            // A live event can establish a replacement store during this request.
+            guard previousStore == state.eventStoreId || fetched.storeId == state.eventStoreId else { return }
+            mergeEvents(fetched.events, storeId: fetched.storeId, state: state, host: host, fromStream: false)
         }
         state.eventRequest = task
         await task.value
@@ -620,12 +624,31 @@ public final class FleetStore {
         }
     }
 
-    private func mergeEvents(_ incoming: [FleetEvent], state: HostRuntimeState,
+    private func mergeEvents(_ incoming: [FleetEvent], storeId: String?, state: HostRuntimeState,
                              host: FleetHostConfig, fromStream: Bool) {
+        var known = Dictionary(state.events.map { ($0.id, $0.timestamp) }, uniquingKeysWith: max)
+        let replaced: Bool
+        if let storeId, let previous = state.eventStoreId {
+            replaced = storeId != previous
+        } else {
+            // Legacy agents have no store ID. A reused ID or newer incident
+            // below the cursor signals a reset, unlike a delayed older page.
+            let newest = state.events.first?.timestamp ?? .min
+            replaced = incoming.contains { event in
+                if let timestamp = known[event.id] { return timestamp != event.timestamp }
+                return event.id <= (state.eventHighWater ?? 0) && event.timestamp > newest
+            }
+        }
+        state.eventStoreId = storeId
+        if replaced {
+            state.eventHighWater = nil
+            state.events.removeAll()
+            known.removeAll(keepingCapacity: true)
+        }
         let watermark = state.eventHighWater
-        var ids = Set(state.events.map(\.id))
         var added: [FleetEvent] = []
-        for event in incoming where ids.insert(event.id).inserted {
+        for event in incoming where known[event.id] == nil {
+            known[event.id] = event.timestamp
             added.append(event)
             if (fromStream || state.eventsSeeded), event.id > (watermark ?? 0),
                event.kind != .alertResolved, event.timestamp > (clearedBeforeMs[host.id] ?? 0) {
@@ -796,7 +819,7 @@ public final class FleetStore {
         case .summary(let summary):
             point = summary.point
         case .event(let event):
-            mergeEvents([event], state: state, host: host, fromStream: true)
+            mergeEvents([event], storeId: event.storeId, state: state, host: host, fromStream: true)
             return
         }
 

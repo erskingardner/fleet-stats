@@ -311,6 +311,8 @@ pub struct FleetEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventsResponse {
+    #[serde(default)]
+    pub store_id: String,
     pub events: Vec<FleetEvent>,
 }
 
@@ -426,7 +428,15 @@ impl Default for AlertConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamMessage {
-    Snapshot { data: HostSnapshot },
-    Summary { data: HostSummary },
-    Event { data: FleetEvent },
+    Snapshot {
+        data: HostSnapshot,
+    },
+    Summary {
+        data: HostSummary,
+    },
+    Event {
+        #[serde(default)]
+        store_id: String,
+        data: FleetEvent,
+    },
 }

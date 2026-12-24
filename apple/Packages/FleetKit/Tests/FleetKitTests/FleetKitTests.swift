@@ -900,6 +900,101 @@ private func sampleHealthJSON(status: String) -> String {
     #expect(state.snapshot?.timestamp != 900_000)
 }
 
+@Test @MainActor func aRecreatedEventDatabaseResumesNotificationsOnThePageOrStream() async throws {
+    let response = #"{"events":[{"id":1,"timestamp":9000,"kind":"alert_triggered","severity":"warning","title":"new","detail":"CPU"}]}"#
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: response) }
+    defer { server.stop() }
+    let page = try FleetJSON.makeDecoder().decode(EventsResponse.self, from: Data(response.utf8))
+    let fresh = try #require(page.events.first)
+    for streamFirst in [false, true] {
+        let (store, host, state) = testStore(port: server.port)
+        state.eventsSeeded = true
+        state.eventHighWater = 80
+        state.events = [FleetEvent(id: streamFirst ? 1 : 80, timestamp: 8_000, kind: .alertTriggered,
+                                  severity: .critical, metric: nil, title: "previous", detail: "",
+                                  processName: nil, processPid: nil, value: nil)]
+        let (notices, sink) = AsyncStream<String>.makeStream()
+        store.onNotification = { sink.yield($0.title) }
+        if streamFirst {
+            store.handleStreamMessage(.event(fresh), for: host)
+            #expect(state.events == [fresh])
+        }
+        await store.refreshEvents(for: host.id)
+        #expect(state.eventHighWater == 1)
+        #expect(state.events == [fresh])
+        store.handleStreamMessage(.event(fresh), for: host)
+        await store.refreshEvents(for: host.id)
+        sink.finish()
+        var titles: [String] = []
+        for await title in notices { titles.append(title) }
+        #expect(titles == ["test: new"])
+    }
+}
+
+@Test @MainActor func databaseIdentitySeparatesEventsEvenIfTheAgentClockWentBack() async throws {
+    let response = #"{"store_id":"new","events":[{"id":1,"timestamp":1000,"kind":"alert_triggered","severity":"warning","title":"new","detail":"CPU"}]}"#
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: response) }
+    defer { server.stop() }
+    let (store, host, state) = testStore(port: server.port)
+    let (notices, sink) = AsyncStream<String>.makeStream()
+    store.onNotification = { sink.yield($0.title) }
+    let old = #"{"type":"event","store_id":"old","data":{"id":80,"timestamp":8000,"kind":"alert_triggered","severity":"warning","title":"old","detail":"CPU"}}"#
+    store.handleStreamMessage(try FleetJSON.makeDecoder().decode(StreamMessage.self, from: Data(old.utf8)), for: host)
+    state.eventHighWater = 80
+    state.eventsSeeded = true
+    await store.refreshEvents(for: host.id)
+    #expect(state.events.map(\.id) == [1])
+    #expect(state.eventHighWater == 1)
+    let next = old.replacingOccurrences(of: "old", with: "next")
+    store.handleStreamMessage(try FleetJSON.makeDecoder().decode(StreamMessage.self, from: Data(next.utf8)), for: host)
+    #expect(state.events.map(\.title) == ["next"])
+    sink.finish()
+    var titles: [String] = []
+    for await title in notices { titles.append(title) }
+    #expect(titles == ["test: old", "test: new", "test: next"])
+}
+
+@Test @MainActor func aLiveStoreChangeRejectsAnInFlightPageFromThePreviousStore() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let server = try LoopbackServer { _ in
+        gate.wait()
+        return LoopbackServer.response(body: #"{"store_id":"old","events":[]}"#)
+    }
+    defer { server.stop(); gate.signal() }
+    let (store, host, state) = testStore(port: server.port)
+    state.eventStoreId = "old"
+    let request = Task { await store.refreshEvents(for: host.id) }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while server.requests.isEmpty && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    try #require(!server.requests.isEmpty)
+    let message = #"{"type":"event","store_id":"new","data":{"id":1,"timestamp":1000,"kind":"alert_triggered","severity":"warning","title":"live","detail":"CPU"}}"#
+    store.handleStreamMessage(try FleetJSON.makeDecoder().decode(StreamMessage.self, from: Data(message.utf8)), for: host)
+    gate.signal()
+    await request.value
+    #expect(state.eventStoreId == "new")
+    #expect(state.events.map(\.title) == ["live"])
+}
+
+@Test @MainActor func aDelayedOlderPageCannotResetEventNotifications() async throws {
+    let response = #"{"events":[{"id":3,"timestamp":3000,"kind":"alert_triggered","severity":"warning","title":"older","detail":"CPU"}]}"#
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: response) }
+    defer { server.stop() }
+    let (store, host, state) = testStore(port: server.port)
+    state.eventsSeeded = true
+    state.eventHighWater = 8
+    state.events = [FleetEvent(id: 8, timestamp: 8_000, kind: .alertTriggered, severity: .critical,
+                              metric: nil, title: "known", detail: "", processName: nil, processPid: nil, value: nil)]
+    let (notices, sink) = AsyncStream<String>.makeStream()
+    store.onNotification = { sink.yield($0.title) }
+    await store.refreshEvents(for: host.id)
+    #expect(state.events.map(\.id) == [8, 3])
+    #expect(state.eventHighWater == 8)
+    sink.finish()
+    for await title in notices { Issue.record("Replayed alert: \(title)") }
+}
+
 @Test @MainActor func anOvertakingStreamEventDoesNotSilenceMissedAlerts() async throws {
     let response = #"{"events":[{"id":9,"timestamp":9000,"kind":"alert_triggered","severity":"warning","title":"missed","detail":"CPU"}]}"#
     let server = try LoopbackServer { _ in LoopbackServer.response(body: response) }

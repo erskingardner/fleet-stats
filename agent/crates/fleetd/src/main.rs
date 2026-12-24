@@ -725,7 +725,10 @@ async fn publish_snapshot(
     }
 
     for fleet_ev in new_events {
-        if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Event { data: fleet_ev }) {
+        if let Some(ev) = BroadcastEvent::from_message(&StreamMessage::Event {
+            store_id: state.storage.event_store_id.clone(),
+            data: fleet_ev,
+        }) {
             let _ = state.tx.send(ev.clone());
             let _ = state.summary_tx.send(ev);
         }
@@ -1145,7 +1148,14 @@ mod tests {
         )
         .await;
         assert_eq!(background.try_recv().unwrap().event, "summary");
-        assert_eq!(background.try_recv().unwrap().event, "event");
+        let event = background.try_recv().unwrap();
+        assert_eq!(event.event, "event");
+        let body: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+        let reopened = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
+        assert!(!reopened.event_store_id.is_empty());
+        assert_eq!(body["store_id"], reopened.event_store_id);
+        let fresh = Storage::open(&dir.join("fresh.db"), 2, 7).unwrap();
+        assert_ne!(fresh.event_store_id, reopened.event_store_id);
         assert_eq!(watching.try_recv().unwrap().event, "snapshot");
         assert_eq!(watching.try_recv().unwrap().event, "event");
 

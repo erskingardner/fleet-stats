@@ -15,6 +15,8 @@ const HEARTBEAT_MS: i64 = 60_000;
 const MAX_PENDING: usize = 300;
 
 pub struct Storage {
+    /// Event IDs are unique only within one SQLite database.
+    pub event_store_id: String,
     reader: Mutex<Connection>,
     week: Mutex<Option<(u64, i64, HistoryResponse)>>,
     revision: AtomicU64,
@@ -106,6 +108,19 @@ impl Storage {
         )
         .map_err(|e| format!("failed initializing schema: {e}"))?;
 
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES ('event_store_id', ?1)",
+            params![format!("{:032x}", rand::random::<u128>())],
+        )
+        .map_err(|e| format!("failed initializing event store ID: {e}"))?;
+        let event_store_id = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='event_store_id'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed reading event store ID: {e}"))?;
+
         let reader = Connection::open(path).map_err(|e| e.to_string())?;
         reader
             .execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA busy_timeout=600;")
@@ -119,6 +134,7 @@ impl Storage {
             .as_deref()
             == Some("1");
         Ok(Self {
+            event_store_id,
             reader: Mutex::new(reader),
             week: Mutex::new(None),
             revision: AtomicU64::new(0),

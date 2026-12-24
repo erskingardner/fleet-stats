@@ -538,7 +538,11 @@ async fn get_events(
     Query(q): Query<EventsQuery>,
 ) -> impl IntoResponse {
     match state.read_db(move |db| db.query_events(q.limit)).await {
-        Ok(events) => (StatusCode::OK, Json(EventsResponse { events })).into_response(),
+        Ok(events) => Json(EventsResponse {
+            store_id: state.storage.event_store_id.clone(),
+            events,
+        })
+        .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
@@ -795,8 +799,11 @@ mod tests {
             process_pid: Some(42),
             value: Some(98.0),
         };
-        let encoded = BroadcastEvent::from_message(&StreamMessage::Event { data: ev })
-            .expect("should encode StreamMessage::Event");
+        let encoded = BroadcastEvent::from_message(&StreamMessage::Event {
+            store_id: "example".into(),
+            data: ev,
+        })
+        .expect("should encode StreamMessage::Event");
         assert_eq!(encoded.event, "event");
 
         let parsed: serde_json::Value =
@@ -881,6 +888,20 @@ mod tests {
                 .expect("encode owned snapshot");
         assert_eq!(from_ref.event, from_msg.event);
         assert_eq!(from_ref.data, from_msg.data);
+    }
+
+    #[tokio::test]
+    async fn event_pages_identify_the_store_even_before_the_first_event() {
+        let state = test_state("", true);
+        let response = get_events(State(state), Query(EventsQuery { limit: 80 }))
+            .await
+            .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["events"], serde_json::json!([]));
+        assert!(data["store_id"].as_str().is_some_and(|id| !id.is_empty()));
     }
 
     #[tokio::test]

@@ -287,6 +287,8 @@ public struct HostSummary: Codable, Sendable {
 }
 
 public struct FleetEvent: Codable, Sendable, Identifiable, Equatable {
+    // Provided by the stream envelope. History carries it once per page.
+    var storeId: String?
     public let id: Int64
     public let timestamp: Int64
     public let kind: EventKind
@@ -304,6 +306,7 @@ public struct FleetEvent: Codable, Sendable, Identifiable, Equatable {
 }
 
 public struct EventsResponse: Codable, Sendable {
+    let storeId: String?
     public let events: [FleetEvent]
 }
 
@@ -391,6 +394,7 @@ extension StreamMessage: Decodable {
     private enum CodingKeys: String, CodingKey {
         case type
         case data
+        case storeId
     }
 
     public init(from decoder: Decoder) throws {
@@ -402,7 +406,9 @@ extension StreamMessage: Decodable {
         case "summary":
             self = .summary(try container.decode(HostSummary.self, forKey: .data))
         case "event":
-            self = .event(try container.decode(FleetEvent.self, forKey: .data))
+            var event = try container.decode(FleetEvent.self, forKey: .data)
+            event.storeId = try container.decodeIfPresent(String.self, forKey: .storeId)
+            self = .event(event)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
