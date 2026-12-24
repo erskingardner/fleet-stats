@@ -216,9 +216,12 @@ if [ "$OS" = "linux" ]; then
     active|activating|reloading|deactivating)
       was_active=1
       echo "==> Waiting for fleetd to save its history..."
-      systemctl stop fleetd.service
-      [ "$(systemctl show -p ActiveState --value fleetd.service)" = inactive ] ||
-        { echo "Service did not stop cleanly" >&2; exit 1; }
+      if ! systemctl stop fleetd.service ||
+          [ "$(systemctl show -p ActiveState --value fleetd.service)" != inactive ]; then
+        echo "fleetd did not stop cleanly. Check 'journalctl -u fleetd.service' for history save errors." >&2
+        echo "If the final save keeps failing, recent history may be lost. Run 'sudo systemctl stop fleetd.service', confirm it stopped, then retry the installer." >&2
+        exit 1
+      fi
       ;;
     *) echo "Unknown fleetd service state" >&2; exit 1 ;;
   esac

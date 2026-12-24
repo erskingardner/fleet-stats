@@ -10,7 +10,10 @@ target=$3
 mode=$4
 id=$(/usr/bin/uuidgen)
 work=${staged%/*}
-marker="${TMPDIR:-$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)}/fleetstats-ready-$id"
+# Foundation uses the desktop user's temporary directory, even when the
+# shell running an update has a private TMPDIR.
+app_tmp=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)
+marker="${app_tmp%/}/fleetstats-ready-$id"
 backup="$target.previous-$id"
 next="$target.incoming-$id"
 case "$target" in /*.app) ;; *) exit 2 ;; esac

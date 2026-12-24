@@ -37,7 +37,13 @@ class InstallTests(unittest.TestCase):
     def test_bundle_replacement(self):
         # Exercise argv quoting and same-volume moves with real directories.
         script = (SCRIPTS / "apply-macos-update.sh").read_text()
+        # A shell can set TMPDIR independently of the app launched by LaunchServices.
+        self.env["TMPDIR"] = str(self.root / "shell")
+        (self.root / "shell").mkdir()
+        self.env["APP_TMP"] = str(self.root / "desktop")
+        (self.root / "desktop").mkdir()
         replacements = {
+            "/usr/bin/getconf": 'test "$1" = DARWIN_USER_TEMP_DIR && echo "$APP_TMP/"',
             "/usr/bin/uuidgen": "echo TEST-ID",
             "/usr/bin/codesign": '[ -d "$4" ] && [ ! -f "$4/damaged" ]',
             "/usr/bin/ditto": '[ "$FAIL" != copy ] && cp -R "$1" "$2"',
@@ -58,10 +64,10 @@ class InstallTests(unittest.TestCase):
                     test -f "$2.previous-$5/old"
                     test -f "$2/new"
                     [ "$FAIL" != launch ] || exit 1
-                    [ "$FAIL" = timeout ] || touch "$TMPDIR/fleetstats-ready-$5"
+                    [ "$FAIL" = timeout ] || touch "$APP_TMP/fleetstats-ready-$5"
                 else
                     test -f "$1/old"
-                    touch "$TMPDIR/reopened"
+                    touch "$PWD/reopened"
                 fi''',
         }
         for command, body in replacements.items():
@@ -174,6 +180,9 @@ class InstallTests(unittest.TestCase):
                 unit.write_text("previous unit")
                 result = self.invoke("install-linux.sh", new, failure=failure)
                 stages = list(binary.parent.glob(".fleetd.*"))
+                if failure == "shutdown-error":
+                    self.assertIn("systemctl stop fleetd.service", result.stderr)
+                    self.assertIn("history", result.stderr)
                 if failure == "still-running":
                     self.assertIn("Cannot confirm fleetd stopped", result.stderr)
                     self.assertEqual(binary.read_text(), new.read_text())
