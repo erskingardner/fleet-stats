@@ -1858,6 +1858,14 @@ brandnew.999,999999,999999,
 ";
         let s0 = parse_nettop_csv(raw_t0);
         assert_eq!(s0.len(), 3);
+        for (pid, name, rx, tx) in [
+            (30159, "io.tailscale.ip", 1000, 500),
+            (42, "Helper, Main", 8000, 2000),
+        ] {
+            let item = &s0[&pid];
+            assert_eq!(item.name, name);
+            assert_eq!((item.bytes_in, item.bytes_out), (rx, tx));
+        }
         let s1 = parse_nettop_csv(raw_t1);
         let rates = compute_nettop_rates(&s0, &s1, 4.0);
         // brandnew.999 has no baseline -> skipped; apsd.605 had 0 delta -> skipped.
