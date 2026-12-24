@@ -69,39 +69,56 @@ final class LocalAgentSupervisor {
         return (port, tok)
     }
 
-    func restart() {
-        stop()
-        if let hostID = lastHostID {
-            shouldRun = true
-            let tok = effectiveToken(for: hostID)
-            let port = pickAvailablePort(startingAt: preferredPort)
-            activePort = port
-            onConfigurationChanged?(port, tok)
-            launchIfNeeded(token: tok, port: port)
+    private var stopping: Task<Void, Never>?
+
+    private func restart() {
+        let shutdown = beginStopping()
+        shouldRun = true
+        let generation = launchGeneration
+        pendingRestartTask = Task { [weak self] in
+            await shutdown?.value
+            guard let self, !Task.isCancelled, self.shouldRun,
+                  self.launchGeneration == generation, let hostID = self.lastHostID else { return }
+            self.stopping = nil
+            let token = self.effectiveToken(for: hostID)
+            let port = self.pickAvailablePort(startingAt: self.preferredPort)
+            self.activePort = port
+            self.launchIfNeeded(token: token, port: port)
+            self.onConfigurationChanged?(port, token)
         }
     }
 
-    func stop() {
+    func stop() async {
+        await beginStopping()?.value
+    }
+
+    private func beginStopping() -> Task<Void, Never>? {
         shouldRun = false
         launchGeneration &+= 1
         pendingRestartTask?.cancel()
         pendingRestartTask = nil
-        if let proc = process {
-            proc.terminationHandler = nil
+        guard let proc = process else { return stopping }
+        process = nil
+        proc.terminationHandler = nil
+        guard proc.isRunning else { return nil }
+        proc.terminate()
+        // The helper exits after acknowledging the final commit. Allow a slow
+        // collector and SQLite retries within the same budget as the service.
+        let task = Task {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while proc.isRunning, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
             if proc.isRunning {
-                let pid = proc.processIdentifier
-                proc.terminate()
-                // Bounded non-blocking wait (max 250ms) so the main thread never deadlocks on quit
-                let deadline = Date().addingTimeInterval(0.25)
-                while proc.isRunning && Date() < deadline {
-                    usleep(10_000)
-                }
-                if proc.isRunning {
-                    Darwin.kill(pid, SIGKILL)
-                }
+                NSLog("FleetStats: helper shutdown timed out")
+                Darwin.kill(proc.processIdentifier, SIGKILL)
+                await Task.detached { proc.waitUntilExit() }.value
+            } else if proc.terminationStatus != 0 {
+                NSLog("FleetStats: helper stopped with status %d", proc.terminationStatus)
             }
         }
-        process = nil
+        stopping = task
+        return task
     }
 
     private var lastHostID: UUID?

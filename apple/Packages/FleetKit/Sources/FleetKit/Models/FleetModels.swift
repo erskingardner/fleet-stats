@@ -43,6 +43,11 @@ public enum EventKind: String, Codable, Sendable {
 }
 
 public struct HealthResponse: Codable, Sendable {
+    public let sampleIntervalSecs: UInt64?
+    public let sampleAgeMs: UInt64?
+    public let storageDegraded: Bool?
+    public let droppedRecords: UInt64?
+    public let samplerErrors: UInt64?
     public let status: String
     public let version: String
     public let hostname: String
@@ -67,6 +72,9 @@ public struct HostInfo: Codable, Sendable, Equatable {
 }
 
 public struct HostSnapshot: Codable, Sendable {
+    /// Absent on agents predating scoped details. False means the lists are cached.
+    public let processesScanned: Bool?
+    public let storageDegraded: Bool?
     public let timestamp: Int64
     public let host: HostInfo
     public let cpu: CpuMetrics
@@ -247,8 +255,8 @@ public struct HistoryPoint: Codable, Sendable, Identifiable {
         self.diskWriteBps = snapshot.disks.totalWriteBps
         self.netUpBps = snapshot.network.uploadBps
         self.netDownBps = snapshot.network.downloadBps
-        self.topCpuProc = snapshot.cpu.topProcesses.first?.name
-        self.topMemProc = snapshot.memory.topProcesses.first?.name
+        self.topCpuProc = snapshot.processesScanned == false ? nil : snapshot.cpu.topProcesses.first?.name
+        self.topMemProc = snapshot.processesScanned == false ? nil : snapshot.memory.topProcesses.first?.name
     }
 }
 
@@ -265,11 +273,13 @@ extension HistoryPoint {
 
 /// The part of a snapshot the app needs while nobody has this host's details open.
 public struct HostSummary: Codable, Sendable {
+    public let storageDegraded: Bool?
     public let point: HistoryPoint
     public let pressureLevel: PressureLevel
     public let activeAlerts: [ActiveAlert]
 
     public init(from snapshot: HostSnapshot) {
+        self.storageDegraded = snapshot.storageDegraded
         self.point = HistoryPoint(from: snapshot)
         self.pressureLevel = snapshot.memory.pressureLevel
         self.activeAlerts = snapshot.activeAlerts
@@ -277,6 +287,8 @@ public struct HostSummary: Codable, Sendable {
 }
 
 public struct FleetEvent: Codable, Sendable, Identifiable, Equatable {
+    // Provided by the stream envelope. History carries it once per page.
+    var storeId: String?
     public let id: Int64
     public let timestamp: Int64
     public let kind: EventKind
@@ -294,6 +306,7 @@ public struct FleetEvent: Codable, Sendable, Identifiable, Equatable {
 }
 
 public struct EventsResponse: Codable, Sendable {
+    let storeId: String?
     public let events: [FleetEvent]
 }
 
@@ -381,6 +394,7 @@ extension StreamMessage: Decodable {
     private enum CodingKeys: String, CodingKey {
         case type
         case data
+        case storeId
     }
 
     public init(from decoder: Decoder) throws {
@@ -392,7 +406,9 @@ extension StreamMessage: Decodable {
         case "summary":
             self = .summary(try container.decode(HostSummary.self, forKey: .data))
         case "event":
-            self = .event(try container.decode(FleetEvent.self, forKey: .data))
+            var event = try container.decode(FleetEvent.self, forKey: .data)
+            event.storeId = try container.decodeIfPresent(String.self, forKey: .storeId)
+            self = .event(event)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,

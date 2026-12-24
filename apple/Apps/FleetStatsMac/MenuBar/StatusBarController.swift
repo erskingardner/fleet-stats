@@ -280,10 +280,10 @@ struct MenuBarStripView: View {
     private var summary: HostSummary? { store.localSummary }
     private var point: HistoryPoint? { summary?.point }
 
-    static let percentColumnWidth: CGFloat = 35
-    static let networkColumnWidth: CGFloat = 59
-    static let columnSpacing: CGFloat = 9
-    static let horizontalPadding: CGFloat = 6
+    nonisolated static let percentColumnWidth: CGFloat = 35
+    nonisolated static let networkColumnWidth: CGFloat = 59
+    nonisolated static let columnSpacing: CGFloat = 9
+    nonisolated static let horizontalPadding: CGFloat = 6
 
     var body: some View {
         HStack(spacing: Self.columnSpacing) {
@@ -559,8 +559,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 closePopover()
                 return
             }
-            store.showingEvents = false
             store.selectedTab = tab
+            store.showingEvents = false
         }
         showPopover()
     }
@@ -586,13 +586,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             store.isShowingDetails = true
             // The strip may have skipped the sample that the popover shows now.
             renderStrip(summary: store.localSummary)
-        }
-        if let hostID = store.selectedHost?.id {
-            store.refreshSnapshot(for: hostID)
-            Task {
-                await store.refreshHistory(for: hostID, window: store.selectedWindow)
-                await store.refreshEvents(for: hostID)
-            }
         }
     }
 

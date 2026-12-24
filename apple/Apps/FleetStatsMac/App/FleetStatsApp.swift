@@ -50,10 +50,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updater.onUpdateAvailable = { [weak self] release in
             self?.notifications.postUpdateAvailable(version: release.tagName)
         }
-        updater.onPrepareToRelaunch = { [weak self] in
-            self?.store.stopAllStreams()
-            self?.supervisor.stop()
-        }
         updater.startBackgroundChecks()
 
         store.onNotification = { [weak self] payload in
@@ -105,14 +101,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Task { await self?.updater.checkForUpdates(userInitiated: true) }
             },
             onQuit: {
-                NSApp.terminate(nil)
+                requestAppTermination()
             }
         )
+
+        // The updater holds on to the old bundle until this launch finishes.
+        let launchArgs = ProcessInfo.processInfo.arguments
+        if let i = launchArgs.firstIndex(of: "--fleetstats-update-id"), i + 1 < launchArgs.count,
+           let id = UUID(uuidString: launchArgs[i + 1]) {
+            let marker = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fleetstats-ready-" + id.uuidString)
+            try? Data().write(to: marker, options: .withoutOverwriting)
+        }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         store.stopAllStreams()
-        supervisor.stop()
+        Task {
+            await supervisor.stop()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     private func makeSettingsHostView(pane: SettingsPane, frame: NSRect) -> NSView {

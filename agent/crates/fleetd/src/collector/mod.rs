@@ -32,22 +32,36 @@ pub enum ProcessScan {
 /// What a process has used since it started, as of one scan.
 #[derive(Default, Clone, Copy)]
 pub struct ProcessTotals {
+    pub started: u64,
     pub cpu_ns: u64,
-    pub disk_read: u64,
-    pub disk_write: u64,
+    pub disk: Option<(u64, u64)>,
 }
 
 impl ProcessTotals {
-    /// CPU percent and disk bytes read and written per second since the last scan. A process that
-    /// scan did not see has started since, so everything it used counts.
-    pub fn rates_since(&self, prev: Option<&ProcessTotals>, dt_secs: f64) -> (f64, u64, u64) {
-        let prev = prev.copied().unwrap_or_default();
+    /// Count lifetime counters only for a process known to have started after the
+    /// previous scan. Missing counters for an older process establish a baseline.
+    pub fn rates_since(
+        &self,
+        prev: Option<&Self>,
+        last_scan: Option<u64>,
+        dt_secs: f64,
+    ) -> (f64, u64, u64) {
+        let baseline = Self {
+            started: self.started,
+            cpu_ns: 0,
+            disk: Some((0, 0)),
+        };
+        let prev = match prev {
+            Some(p) if p.started == self.started => p,
+            _ if last_scan.is_some_and(|at| self.started > at) => &baseline,
+            _ => return (0., 0, 0),
+        };
         let per_sec = |now: u64, prev: u64| now.saturating_sub(prev) as f64 / dt_secs;
-        (
-            per_sec(self.cpu_ns, prev.cpu_ns) / 10_000_000.0,
-            per_sec(self.disk_read, prev.disk_read) as u64,
-            per_sec(self.disk_write, prev.disk_write) as u64,
-        )
+        let (r, w) = match (self.disk, prev.disk) {
+            (Some((r, w)), Some((pr, pw))) => (per_sec(r, pr) as u64, per_sec(w, pw) as u64),
+            _ => (0, 0),
+        };
+        (per_sec(self.cpu_ns, prev.cpu_ns) / 10_000_000., r, w)
     }
 }
 
@@ -131,15 +145,32 @@ mod tests {
     fn rates_of_a_process_count_everything_since_the_last_scan() {
         let used = |cpu_secs: u64, disk_read, disk_write| ProcessTotals {
             cpu_ns: cpu_secs * 1_000_000_000,
-            disk_read,
-            disk_write,
+            started: 100,
+            disk: Some((disk_read, disk_write)),
         };
         let now = used(15, 9_000, 4_000);
-        assert_eq!(now.rates_since(Some(&used(10, 5_000, 4_000)), 10.0), (50.0, 400, 0));
-        // Not seen by the last scan, so it started after it.
-        assert_eq!(now.rates_since(None, 10.0), (150.0, 900, 400));
+        assert_eq!(
+            now.rates_since(Some(&used(10, 5_000, 4_000)), Some(110), 10.0),
+            (50.0, 400, 0)
+        );
+        // New process, transient access failure, reused PID, and missing I/O.
+        assert_eq!(now.rates_since(None, Some(110), 10.0), (0., 0, 0));
+        let other = ProcessTotals {
+            started: 70,
+            ..used(2, 0, 0)
+        };
+        assert_eq!(now.rates_since(Some(&other), Some(110), 10.0), (0., 0, 0));
+        let hidden = ProcessTotals {
+            disk: None,
+            ..used(10, 0, 0)
+        };
+        assert_eq!(now.rates_since(Some(&hidden), Some(110), 10.0), (50., 0, 0));
+        assert_eq!(now.rates_since(None, Some(90), 10.0), (150.0, 900, 400));
         // Lower totals mean that another process now has this pid.
-        assert_eq!(now.rates_since(Some(&used(20, 9_500, 4_500)), 10.0), (0.0, 0, 0));
+        assert_eq!(
+            now.rates_since(Some(&used(20, 9_500, 4_500)), Some(110), 10.0),
+            (0.0, 0, 0)
+        );
     }
 
     /// Keeps every core busy, so that this process is sure to be among the top CPU users.

@@ -16,6 +16,7 @@ set -eu
 
 REPO="${FLEETSTATS_REPO:-erskingardner/fleet-stats}"
 VERSION="latest"
+LOCAL_BINARY=""
 TOKEN=""
 REQUIRE_TOKEN="0"
 NO_TOKEN="0"
@@ -23,6 +24,10 @@ BIND_ADDR="tailscale:9470"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --local-binary)
+      LOCAL_BINARY="$2"
+      shift 2
+      ;;
     --token)
       TOKEN="$2"
       shift 2
@@ -94,41 +99,46 @@ TMP_DIR="$(mktemp -d)"
 chmod 0700 "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "==> Downloading ${ASSET} & SHA256SUMS.txt from ${REPO} (${VERSION})..."
-if ! curl -fsSL --proto '=https' --tlsv1.2 "$DOWNLOAD_URL" -o "${TMP_DIR}/${ASSET}"; then
-  echo "Failed to download ${DOWNLOAD_URL}" >&2
-  echo "Make sure a GitHub release exists at https://github.com/${REPO}/releases" >&2
-  exit 1
-fi
-if ! curl -fsSL --proto '=https' --tlsv1.2 "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS.txt"; then
-  echo "Failed to download ${SUMS_URL} for checksum verification" >&2
-  exit 1
-fi
-
-echo "==> Verifying SHA-256 checksum..."
-EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "ERROR: No SHA-256 entry found for ${ASSET} in SHA256SUMS.txt" >&2
-  exit 1
-fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+if [ -n "$LOCAL_BINARY" ]; then
+  [ "$OS" = linux ] || { echo "Local installation requires Linux" >&2; exit 1; }
+  cp "$LOCAL_BINARY" "$TMP_DIR/$ASSET"
 else
-  echo "ERROR: Neither sha256sum nor shasum found to verify binary integrity" >&2
-  exit 1
-fi
+  echo "==> Downloading ${ASSET} & SHA256SUMS.txt from ${REPO} (${VERSION})..."
+  if ! curl -fsSL --proto '=https' --tlsv1.2 "$DOWNLOAD_URL" -o "${TMP_DIR}/${ASSET}"; then
+    echo "Failed to download ${DOWNLOAD_URL}" >&2
+    echo "Make sure a GitHub release exists at https://github.com/${REPO}/releases" >&2
+    exit 1
+  fi
+  if ! curl -fsSL --proto '=https' --tlsv1.2 "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+    echo "Failed to download ${SUMS_URL} for checksum verification" >&2
+    exit 1
+  fi
 
-if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  echo "ERROR: SHA-256 checksum mismatch for ${ASSET}!" >&2
-  echo "  Expected: ${EXPECTED_SHA}" >&2
-  echo "  Actual:   ${ACTUAL_SHA}" >&2
-  exit 1
+  echo "==> Verifying SHA-256 checksum..."
+  EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+  if [ -z "$EXPECTED_SHA" ]; then
+    echo "ERROR: No SHA-256 entry found for ${ASSET} in SHA256SUMS.txt" >&2
+    exit 1
+  fi
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+  else
+    echo "ERROR: Neither sha256sum nor shasum found to verify binary integrity" >&2
+    exit 1
+  fi
+
+  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    echo "ERROR: SHA-256 checksum mismatch for ${ASSET}!" >&2
+    echo "  Expected: ${EXPECTED_SHA}" >&2
+    echo "  Actual:   ${ACTUAL_SHA}" >&2
+    exit 1
+  fi
+  echo "    Checksum OK (${ACTUAL_SHA})"
+  chmod 0755 "${TMP_DIR}/${ASSET}"
 fi
-echo "    Checksum OK (${ACTUAL_SHA})"
-chmod 0755 "${TMP_DIR}/${ASSET}"
 
 if [ "$OS" = "linux" ]; then
   if [ "$(id -u)" -ne 0 ]; then
@@ -136,14 +146,87 @@ if [ "$OS" = "linux" ]; then
     exit 1
   fi
 
-  if systemctl is-active --quiet fleetd.service 2>/dev/null; then
-    echo "==> Stopping existing fleetd service..."
-    # Don't kill it first: the agent saves its latest samples when it is asked to stop.
-    systemctl stop fleetd.service 2>/dev/null || true
-  fi
-
-  echo "==> Installing /usr/local/bin/fleetd..."
-  install -m 0755 "${TMP_DIR}/${ASSET}" /usr/local/bin/fleetd
+  # Stage on the destination filesystem. A failed stop must never lead to
+  # replacing the executable of a running service.
+  mkdir -p /usr/local/bin
+  stage=$(mktemp -d /usr/local/bin/.fleetd.XXXXXXXX)
+  fleetd=/usr/local/bin/fleetd
+  unit=/etc/systemd/system/fleetd.service
+  config=/etc/fleetd/config.toml
+  was_active=0
+  replacing=0
+  attempted_start=0
+  restore_agent() {
+    result=$?
+    trap - EXIT
+    # Do not let a failed service command abort the rest of rollback.
+    set +e
+    restored=1
+    if [ "$replacing" = 1 ]; then
+      echo "Restoring the previous installation from $stage" >&2
+      if [ "$attempted_start" = 1 ]; then
+        systemctl stop fleetd.service
+        # A failed stop may still leave a stopped unit. Never overwrite
+        # a running service or discard the backup if its state is unknown.
+        case "$(systemctl show -p ActiveState --value fleetd.service)" in
+          inactive|failed) ;;
+          *)
+            echo "Cannot confirm fleetd stopped. Backups retained in $stage" >&2
+            rm -rf "$TMP_DIR"
+            exit "$result" ;;
+        esac
+      fi
+      if [ -f "$stage/previous" ]; then
+        mv -f "$stage/previous" "$fleetd" || restored=0
+      else
+        rm -f "$fleetd" || restored=0
+      fi
+      if [ -f "$stage/config" ]; then
+        cp -p "$stage/config" "$config" || restored=0
+      else
+        rm -f "$config" || restored=0
+      fi
+      if [ -f "$stage/unit" ]; then
+        cp -p "$stage/unit" "$unit" || restored=0
+      elif [ -f "$unit" ]; then
+        systemctl disable fleetd.service
+        rm -f "$unit" || restored=0
+      fi
+      systemctl daemon-reload
+    fi
+    if [ "$restored" = 1 ]; then
+      if [ "$was_active" = 1 ] && ! systemctl is-active --quiet fleetd.service; then
+        systemctl start fleetd.service || echo "Could not restart the previous fleetd" >&2
+      fi
+      rm -rf "$stage"
+    else
+      echo "Rollback incomplete. Backups retained in $stage" >&2
+    fi
+    rm -rf "$TMP_DIR"
+    exit "$result"
+  }
+  trap restore_agent EXIT
+  install -m 0755 "$TMP_DIR/$ASSET" "$stage/new"
+  if [ -f "$fleetd" ]; then cp -p "$fleetd" "$stage/previous"; fi
+  if [ -f "$config" ]; then cp -p "$config" "$stage/config"; fi
+  if [ -f "$unit" ]; then cp -p "$unit" "$stage/unit"; fi
+  service_state=$(systemctl show -p ActiveState --value fleetd.service)
+  case "$service_state" in
+    inactive|failed) ;;
+    active|activating|reloading|deactivating)
+      was_active=1
+      echo "==> Waiting for fleetd to save its history..."
+      if ! systemctl stop fleetd.service ||
+          [ "$(systemctl show -p ActiveState --value fleetd.service)" != inactive ]; then
+        echo "fleetd did not stop cleanly. Check 'journalctl -u fleetd.service' for history save errors." >&2
+        echo "If the final save keeps failing, recent history may be lost. Run 'sudo systemctl stop fleetd.service', confirm it stopped, then retry the installer." >&2
+        exit 1
+      fi
+      ;;
+    *) echo "Unknown fleetd service state" >&2; exit 1 ;;
+  esac
+  replacing=1
+  mv -f "$stage/new" "$fleetd"
 
   if ! id -u fleetd >/dev/null 2>&1; then
     echo "==> Creating system user 'fleetd'..."
@@ -160,15 +243,14 @@ if [ "$OS" = "linux" ]; then
   chmod 0750 /etc/fleetd /var/lib/fleetd
 
   if [ ! -f /etc/fleetd/config.toml ] || [ -n "$TOKEN" ] || [ "$REQUIRE_TOKEN" = "1" ] || [ "$NO_TOKEN" = "1" ]; then
-    INIT_FLAGS="--bind ${BIND_ADDR}"
+    set -- --bind "$BIND_ADDR"
     if [ "$REQUIRE_TOKEN" = "1" ]; then
-      INIT_FLAGS="${INIT_FLAGS} --require-token"
+      set -- "$@" --require-token
     fi
     if [ "$NO_TOKEN" = "1" ]; then
-      INIT_FLAGS="${INIT_FLAGS} --no-token"
+      set -- "$@" --no-token
     fi
-    # shellcheck disable=SC2086
-    FLEETD_TOKEN="$TOKEN" /usr/local/bin/fleetd --config /etc/fleetd/config.toml init $INIT_FLAGS >/dev/null
+    FLEETD_TOKEN="$TOKEN" "$fleetd" --config "$config" init "$@" >/dev/null
     sed -i 's|^db_path = .*|db_path = "/var/lib/fleetd/fleetd.db"|' /etc/fleetd/config.toml
     chown fleetd:fleetd /etc/fleetd/config.toml
     chmod 0600 /etc/fleetd/config.toml
@@ -213,10 +295,36 @@ WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
+  attempted_start=1
   systemctl enable --now fleetd.service
-  systemctl restart fleetd.service
-
   FINAL_TOKEN="$(/usr/local/bin/fleetd --config /etc/fleetd/config.toml print-token)"
+  # Probe only a loopback listener from the installed config. Never send a token
+  # to a configured remote address or expose it in the curl argument list.
+  port=$(sed -nE 's/^bind[[:space:]]*=[[:space:]]*"(tailscale|127\.0\.0\.1):([0-9]+)".*/\2/p' /etc/fleetd/config.toml)
+  ready=0
+  attempt=0
+  while [ "$attempt" -lt 10 ]; do
+    if systemctl is-active --quiet fleetd.service; then
+      if [ -z "$port" ] || ! command -v curl >/dev/null 2>&1; then
+        # An interface-only service may legitimately be waiting for Tailscale.
+        sleep 1
+        if systemctl is-active --quiet fleetd.service; then ready=1; break; fi
+      elif printf 'Authorization: Bearer %s\n' "$FINAL_TOKEN" |
+          curl -q --noproxy '*' --max-time 1 -fs -H 'X-FleetStats: 1' -H @- \
+            "http://127.0.0.1:$port/v1/health" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"(ok|degraded)"'; then
+        ready=1
+        break
+      fi
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.3
+  done
+  if [ "$ready" != 1 ]; then
+    echo "fleetd failed its readiness check" >&2
+    exit 1
+  fi
+  replacing=0
+  was_active=0
   TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || hostname -f 2>/dev/null || hostname)"
 
   echo ""
@@ -243,15 +351,14 @@ else
   chmod 0700 "$CFG_DIR" "$LOG_DIR"
 
   if [ ! -f "$CFG_PATH" ] || [ -n "$TOKEN" ] || [ "$REQUIRE_TOKEN" = "1" ] || [ "$NO_TOKEN" = "1" ]; then
-    INIT_FLAGS="--bind ${BIND_ADDR}"
+    set -- --bind "$BIND_ADDR"
     if [ "$REQUIRE_TOKEN" = "1" ]; then
-      INIT_FLAGS="${INIT_FLAGS} --require-token"
+      set -- "$@" --require-token
     fi
     if [ "$NO_TOKEN" = "1" ]; then
-      INIT_FLAGS="${INIT_FLAGS} --no-token"
+      set -- "$@" --no-token
     fi
-    # shellcheck disable=SC2086
-    FLEETD_TOKEN="$TOKEN" /usr/local/bin/fleetd --config "$CFG_PATH" init $INIT_FLAGS >/dev/null
+    FLEETD_TOKEN="$TOKEN" /usr/local/bin/fleetd --config "$CFG_PATH" init "$@" >/dev/null
   fi
 
   PLIST="${HOME}/Library/LaunchAgents/com.paper-robin.fleetd.plist"

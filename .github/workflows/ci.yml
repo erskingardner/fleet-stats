@@ -19,7 +19,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check scripts
-        run: shellcheck scripts/*.sh
+        run: |
+          shellcheck scripts/*.sh
+          python3 scripts/tests/test_installers.py
 
       - name: Install musl tools
         run: |
@@ -46,9 +48,28 @@ jobs:
       - name: Test FleetKit
         run: swift test --package-path apple/Packages/FleetKit
 
+      - name: Test asynchronous app shutdown
+        run: |
+          swiftc -swift-version 6 apple/Apps/FleetStatsMac/App/AppTermination.swift \
+            scripts/tests/AppTerminationTest.swift -o "$RUNNER_TEMP/test-quit"
+          "$RUNNER_TEMP/test-quit"
+
+      - name: Install Intel helper target
+        run: rustup target add x86_64-apple-darwin
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
       # The release runs the same script, so a broken build shows up here and not after tagging.
       - name: Build fleetd & FleetStats.dmg
         run: ./scripts/build-dmg.sh
+
+      - name: Verify universal app and helper
+        run: |
+          app=apple/build/ReleaseDerivedData/Build/Products/Release/FleetStats.app
+          for arch in arm64 x86_64; do
+            lipo "$app/Contents/MacOS/FleetStats" -verify_arch "$arch"
+            lipo "$app/Contents/Helpers/fleetd" -verify_arch "$arch"
+          done
+          test -s "$app/Contents/Resources/apply-macos-update.sh"
+          hdiutil verify dist/FleetStats.dmg

@@ -42,6 +42,11 @@ pub enum EventKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
+    pub sample_interval_secs: u64,
+    pub sample_age_ms: u64,
+    pub sampler_errors: u64,
+    pub storage_degraded: bool,
+    pub dropped_records: u64,
     pub status: String,
     pub version: String,
     pub hostname: String,
@@ -75,8 +80,10 @@ pub struct HostSnapshot {
     pub disks: DiskMetrics,
     pub network: NetworkMetrics,
     pub active_alerts: Vec<ActiveAlert>,
+    #[serde(default)]
+    pub storage_degraded: bool,
     /// False when the CPU, memory and disk lists repeat those of an earlier sample.
-    #[serde(skip)]
+    #[serde(default)]
     pub processes_scanned: bool,
 }
 
@@ -271,6 +278,7 @@ impl From<&HostSnapshot> for HistoryPoint {
 /// The part of a snapshot a client needs while nobody has this host's details open.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostSummary {
+    pub storage_degraded: bool,
     pub point: HistoryPoint,
     pub pressure_level: PressureLevel,
     pub active_alerts: Vec<ActiveAlert>,
@@ -279,6 +287,7 @@ pub struct HostSummary {
 impl From<&HostSnapshot> for HostSummary {
     fn from(snap: &HostSnapshot) -> Self {
         Self {
+            storage_degraded: snap.storage_degraded,
             point: snap.into(),
             pressure_level: snap.memory.pressure_level,
             active_alerts: snap.active_alerts.clone(),
@@ -302,6 +311,8 @@ pub struct FleetEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventsResponse {
+    #[serde(default)]
+    pub store_id: String,
     pub events: Vec<FleetEvent>,
 }
 
@@ -417,7 +428,15 @@ impl Default for AlertConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamMessage {
-    Snapshot { data: HostSnapshot },
-    Summary { data: HostSummary },
-    Event { data: FleetEvent },
+    Snapshot {
+        data: HostSnapshot,
+    },
+    Summary {
+        data: HostSummary,
+    },
+    Event {
+        #[serde(default)]
+        store_id: String,
+        data: FleetEvent,
+    },
 }

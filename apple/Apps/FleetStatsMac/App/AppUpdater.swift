@@ -28,8 +28,8 @@ enum UpdatePhase: Equatable {
 @MainActor
 final class AppUpdater {
     private static let repo = "erskingardner/fleet-stats"
-    private static let expectedTeamID = "8Z6Q2LZ77W"
-    private static let expectedBundleID = "com.paper-robin.fleetstats"
+    nonisolated private static let expectedTeamID = "8Z6Q2LZ77W"
+    nonisolated private static let expectedBundleID = "com.paper-robin.fleetstats"
 
     var phase: UpdatePhase = .idle
     var lastCheckedAt: Date?
@@ -49,7 +49,6 @@ final class AppUpdater {
     }
 
     var onUpdateAvailable: ((AppReleaseInfo) -> Void)?
-    var onPrepareToRelaunch: (() -> Void)?
 
     private var backgroundTask: Task<Void, Never>?
     private let session: URLSession
@@ -233,102 +232,72 @@ final class AppUpdater {
             }
 
             // 2. Download FleetStats.dmg with progress
-            try await downloadFile(from: release.dmgURL, to: dmgDest) { progress in
-                Task { @MainActor [weak self] in
+            try await downloadFile(from: release.dmgURL, to: dmgDest) { [weak self] progress in
+                Task { @MainActor in
                     self?.phase = .downloading(0.05 + progress * 0.85)
                 }
             }
 
             // 3. Verify SHA-256 checksum
             phase = .verifying
-            let actualSHA = try sha256Hex(of: dmgDest)
-            guard actualSHA.lowercased() == expectedSHA.lowercased() else {
-                throw UpdateError.message("SHA-256 checksum mismatch! Update aborted.")
-            }
-
-            // 4. Mount DMG, verify Apple Developer ID code signature & Team ID, and stage .app
-            try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
-            try runTool("/usr/bin/hdiutil", args: [
-                "attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, dmgDest.path
-            ])
-            // Detaches at the end of this block, not of the function: quitting below never gets that far.
-            do {
-                defer {
-                    _ = try? runTool("/usr/bin/hdiutil", args: ["detach", mountDir.path, "-force"])
+            try await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                guard try Self.sha256Hex(of: dmgDest).lowercased() == expectedSHA.lowercased() else {
+                    throw UpdateError.message("SHA-256 checksum mismatch! Update aborted.")
                 }
-
-                let mountedApp = mountDir.appendingPathComponent("FleetStats.app")
-                guard fm.fileExists(atPath: mountedApp.path) else {
-                    throw UpdateError.message("FleetStats.app not found inside DMG")
+                try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+                try Self.runTool("/usr/bin/hdiutil", args: [
+                    "attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, dmgDest.path
+                ])
+                do {
+                    let app = mountDir.appendingPathComponent("FleetStats.app")
+                    try Self.verifySignedBundle(at: app)
+                    try fm.copyItem(at: app, to: stagedApp)
+                } catch {
+                    try? Self.runTool("/usr/bin/hdiutil", args: ["detach", mountDir.path, "-force"])
+                    throw error
                 }
+                try Self.runTool("/usr/bin/hdiutil", args: ["detach", mountDir.path, "-force"])
+            }.value
 
-                // Strict signature + Developer ID Team + Bundle ID verification
-                try verifySignedBundle(at: mountedApp)
-
-                // Copy verified app out of DMG before detaching
-                try fm.copyItem(at: mountedApp, to: stagedApp)
-            }
-
-            // 5. Swap running bundle & relaunch
+            // 4. Swap running bundle & relaunch
             phase = .installing
             let targetAppURL = Bundle.main.bundleURL
             try launchSwapScript(stagedApp: stagedApp, targetApp: targetAppURL, workDir: workDir)
 
-            onPrepareToRelaunch?()
-            NSApp.terminate(nil)
+            requestAppTermination()
         } catch {
             try? fm.removeItem(at: workDir)
             phase = .failed(error.localizedDescription)
         }
     }
 
-    private func verifySignedBundle(at appURL: URL) throws {
+    nonisolated private static func verifySignedBundle(at appURL: URL) throws {
         try runTool("/usr/bin/codesign", args: ["--verify", "--deep", "--strict", appURL.path])
         let details = try runToolCapturingOutput("/usr/bin/codesign", args: ["-dv", "--verbose=4", appURL.path])
-        guard details.contains("Identifier=\(Self.expectedBundleID)") else {
+        let fields = details.components(separatedBy: .newlines)
+        guard fields.contains("Identifier=\(Self.expectedBundleID)") else {
             throw UpdateError.message("Downloaded app bundle ID does not match \(Self.expectedBundleID)")
         }
-        guard details.contains("TeamIdentifier=\(Self.expectedTeamID)") else {
+        guard fields.contains("TeamIdentifier=\(Self.expectedTeamID)") else {
             throw UpdateError.message("Downloaded app is not signed by expected Developer Team (\(Self.expectedTeamID))")
         }
     }
 
     private func launchSwapScript(stagedApp: URL, targetApp: URL, workDir: URL) throws {
         let pid = ProcessInfo.processInfo.processIdentifier
-        let scriptURL = workDir.appendingPathComponent("apply-update.sh")
-        let targetParent = targetApp.deletingLastPathComponent().path
-        let needsElevation = !FileManager.default.isWritableFile(atPath: targetParent)
-
-        let swapBlock: String
-        if needsElevation {
-            swapBlock = """
-            /usr/bin/osascript -e "do shell script \\"rm -rf '\(targetApp.path)' && mv '\(stagedApp.path)' '\(targetApp.path)' && xattr -dr com.apple.quarantine '\(targetApp.path)' 2>/dev/null || true\\" with administrator privileges"
-            """
-        } else {
-            swapBlock = """
-            rm -rf "\(targetApp.path)"
-            mv "\(stagedApp.path)" "\(targetApp.path)"
-            xattr -dr com.apple.quarantine "\(targetApp.path)" 2>/dev/null || true
-            """
+        guard let source = Bundle.main.url(forResource: "apply-macos-update", withExtension: "sh") else {
+            throw UpdateError.message("The update helper is missing.")
         }
-
-        let script = """
-        #!/bin/sh
-        set -e
-        while kill -0 \(pid) 2>/dev/null; do
-          sleep 0.2
-        done
-        \(swapBlock)
-        open -n "\(targetApp.path)"
-        rm -rf "\(workDir.path)"
-        """
-
-        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
-
+        let script = workDir.appendingPathComponent("apply-update.sh")
+        try FileManager.default.copyItem(at: source, to: script)
+        let parent = targetApp.deletingLastPathComponent()
+        let canReplace = FileManager.default.isWritableFile(atPath: parent.path)
+            && FileManager.default.isWritableFile(atPath: targetApp.path)
+        let mode = canReplace ? "user" : "admin"
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = [scriptURL.path]
+        proc.arguments = [script.path, String(pid), stagedApp.path, targetApp.path, mode]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
@@ -355,7 +324,7 @@ final class AppUpdater {
         }
     }
 
-    private func sha256Hex(of fileURL: URL) throws -> String {
+    nonisolated private static func sha256Hex(of fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -381,34 +350,25 @@ final class AppUpdater {
         return nil
     }
 
-    private func runTool(_ path: String, args: [String]) throws {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: path)
-        proc.arguments = args
-        let errPipe = Pipe()
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        if proc.terminationStatus != 0 {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw UpdateError.message(errText.isEmpty ? "\(path) exited with \(proc.terminationStatus)" : errText.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
+    nonisolated private static func runTool(_ path: String, args: [String]) throws {
+        _ = try runToolCapturingOutput(path, args: args)
     }
 
-    private func runToolCapturingOutput(_ path: String, args: [String]) throws -> String {
+    nonisolated private static func runToolCapturingOutput(_ path: String, args: [String]) throws -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = args
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
         try proc.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return out + "\n" + err
+        let output = String(decoding: data, as: UTF8.self)
+        guard proc.terminationStatus == 0 else {
+            throw UpdateError.message(output.isEmpty ? "\(path) exited with \(proc.terminationStatus)" : output)
+        }
+        return output
     }
 }
 

@@ -152,6 +152,7 @@ unsafe extern "C" {
     fn mach_host_self() -> u32;
     fn mach_task_self() -> u32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     fn host_processor_info(
         host: u32,
@@ -249,6 +250,7 @@ pub struct MacosCollector {
     prev_core_ticks: Vec<[u32; CPU_STATE_MAX]>,
     pids_buf: Vec<i32>,
     prev_scan_at: Option<Instant>,
+    prev_scan_ticks: Option<u64>,
     prev_procs: HashMap<u32, ProcessTotals>,
     top_processes: TopProcesses,
     uid_cache: HashMap<u32, String>,
@@ -257,7 +259,7 @@ pub struct MacosCollector {
     prev_if_bytes: HashMap<String, (u64, u64)>,
     last_nettop_attempt: Option<Instant>,
     last_nettop_sample_at: Option<Instant>,
-    prev_nettop: HashMap<u32, (u64, u64)>,
+    prev_nettop: HashMap<u32, NettopSample>,
     /// `None` until two samples have been compared.
     cached_nettop_top: Option<Vec<ProcessNetIo>>,
 }
@@ -311,6 +313,7 @@ impl MacosCollector {
             prev_core_ticks: Vec::new(),
             pids_buf: Vec::new(),
             prev_scan_at: None,
+            prev_scan_ticks: None,
             prev_procs: HashMap::new(),
             top_processes: TopProcesses::default(),
             uid_cache: HashMap::new(),
@@ -411,6 +414,9 @@ impl MacosCollector {
         }
 
         let now = Instant::now();
+        let last_scan = self
+            .prev_scan_ticks
+            .replace(unsafe { mach_absolute_time() });
         let dt_secs = self
             .prev_scan_at
             .replace(now)
@@ -446,12 +452,12 @@ impl MacosCollector {
             let pid_u32 = pid as u32;
             let totals = ProcessTotals {
                 cpu_ns,
-                disk_read: usage.ri_diskio_bytesread,
-                disk_write: usage.ri_diskio_byteswritten,
+                started: usage.ri_proc_start_abstime,
+                disk: Some((usage.ri_diskio_bytesread, usage.ri_diskio_byteswritten)),
             };
             if dt_secs > 0.05 {
                 let (cpu_pct, read_bps, write_bps) =
-                    totals.rates_since(self.prev_procs.get(&pid_u32), dt_secs);
+                    totals.rates_since(self.prev_procs.get(&pid_u32), last_scan, dt_secs);
                 if cpu_pct >= 0.05 {
                     cpu_candidates.push(CpuCandidate {
                         pid: pid_u32,
@@ -542,19 +548,7 @@ impl MacosCollector {
 
     /// None if the process has exited in the meantime.
     fn name_and_user(&mut self, pid: u32) -> Option<(String, String)> {
-        let mut bsd: ProcBsdInfo = unsafe { zeroed() };
-        let got_bsd = unsafe {
-            proc_pidinfo(
-                pid as i32,
-                PROC_PIDTBSDINFO,
-                0,
-                &mut bsd as *mut _ as *mut c_void,
-                size_of::<ProcBsdInfo>() as i32,
-            )
-        };
-        if got_bsd <= 0 {
-            return None;
-        }
+        let bsd = read_bsd_info(pid)?;
         let name = cstr_to_string(&extract_proc_name_buf(&bsd)?);
         Some((name, resolve_uid(&mut self.uid_cache, bsd.pbi_uid)))
     }
@@ -951,10 +945,7 @@ impl MacosCollector {
             self.cached_nettop_top =
                 Some(compute_nettop_rates(&self.prev_nettop, &current, dt_secs));
         }
-        self.prev_nettop = current
-            .into_iter()
-            .map(|(pid, (_, bytes_in, bytes_out))| (pid, (bytes_in, bytes_out)))
-            .collect();
+        self.prev_nettop = current;
         self.last_nettop_sample_at = Some(sampled_at);
         self.cached_nettop_top.clone().unwrap_or_default()
     }
@@ -1014,6 +1005,7 @@ impl PlatformCollector for MacosCollector {
             disks,
             network,
             active_alerts: Vec::new(),
+            storage_degraded: false,
             processes_scanned: scan != ProcessScan::Skip,
         };
 
@@ -1098,6 +1090,20 @@ fn list_readable_pids_into(pids: &mut Vec<i32>) {
         )
     };
     pids.truncate(written.max(0) as usize / size_of::<i32>());
+}
+
+fn read_bsd_info(pid: u32) -> Option<ProcBsdInfo> {
+    let mut bsd: ProcBsdInfo = unsafe { zeroed() };
+    let got_bsd = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            PROC_PIDTBSDINFO,
+            0,
+            &mut bsd as *mut _ as *mut c_void,
+            size_of::<ProcBsdInfo>() as i32,
+        )
+    };
+    (got_bsd == size_of::<ProcBsdInfo>() as i32).then_some(bsd)
 }
 
 /// What a process has used since it started. None if it has exited or belongs to someone else.
@@ -1536,8 +1542,15 @@ fn run_command_with_open_stdin(mut cmd: Command, timeout: Duration) -> Option<St
     }
 }
 
-fn parse_nettop_csv(raw: &str) -> HashMap<u32, (String, u64, u64)> {
-    let mut parsed: HashMap<u32, (String, u64, u64)> = HashMap::new();
+struct NettopSample {
+    name: String,
+    started: Option<(u64, u64)>,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+fn parse_nettop_csv(raw: &str) -> HashMap<u32, NettopSample> {
+    let mut parsed = HashMap::<u32, NettopSample>::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         let trimmed = trimmed.strip_suffix(',').unwrap_or(trimmed);
@@ -1572,10 +1585,17 @@ fn parse_nettop_csv(raw: &str) -> HashMap<u32, (String, u64, u64)> {
         parsed
             .entry(pid)
             .and_modify(|e| {
-                e.1 = e.1.saturating_add(bytes_in);
-                e.2 = e.2.saturating_add(bytes_out);
+                e.bytes_in = e.bytes_in.saturating_add(bytes_in);
+                e.bytes_out = e.bytes_out.saturating_add(bytes_out);
             })
-            .or_insert_with(|| (name.to_string(), bytes_in, bytes_out));
+            .or_insert_with(|| NettopSample {
+                name: name.to_string(),
+                // nettop includes other users' daemons. Query their identity at
+                // traffic poll time, independently of the UID-limited usage scan.
+                started: read_bsd_info(pid).map(|p| (p.pbi_start_tvsec, p.pbi_start_tvusec)),
+                bytes_in,
+                bytes_out,
+            });
     }
     parsed
 }
@@ -1584,34 +1604,43 @@ fn parse_nettop_csv(raw: &str) -> HashMap<u32, (String, u64, u64)> {
 /// Because `-L 1` reports cumulative totals for currently open sockets only, short-lived flows
 /// that close between polls are under-counted (matching Linux `SOCK_DIAG` polling).
 fn compute_nettop_rates(
-    prev: &HashMap<u32, (u64, u64)>,
-    current: &HashMap<u32, (String, u64, u64)>,
+    prev: &HashMap<u32, NettopSample>,
+    current: &HashMap<u32, NettopSample>,
     dt_secs: f64,
 ) -> Vec<ProcessNetIo> {
     if dt_secs <= 0.05 {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (&pid, (name, bytes_in, bytes_out)) in current {
-        let Some(&(prev_in, prev_out)) = prev.get(&pid) else {
+    for (&pid, sample) in current {
+        let Some(old) = prev.get(&pid) else {
             continue;
         };
-        let download_bps = (bytes_in.saturating_sub(prev_in) as f64 / dt_secs) as u64;
-        let upload_bps = (bytes_out.saturating_sub(prev_out) as f64 / dt_secs) as u64;
+        // If BSD metadata is inaccessible at both polls, still require
+        // the process name to agree before attributing traffic.
+        if sample.started != old.started || sample.name != old.name {
+            continue;
+        }
+        let download_bps = (sample.bytes_in.saturating_sub(old.bytes_in) as f64 / dt_secs) as u64;
+        let upload_bps = (sample.bytes_out.saturating_sub(old.bytes_out) as f64 / dt_secs) as u64;
         let total_bps = download_bps.saturating_add(upload_bps);
         if total_bps == 0 {
             continue;
         }
         out.push(ProcessNetIo {
             pid,
-            name: name.clone(),
+            name: sample.name.clone(),
             user: String::new(),
             upload_bps,
             download_bps,
             total_bps,
         });
     }
-    out.sort_by(|a, b| b.total_bps.cmp(&a.total_bps).then_with(|| a.pid.cmp(&b.pid)));
+    out.sort_by(|a, b| {
+        b.total_bps
+            .cmp(&a.total_bps)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
     out.truncate(12);
     out
 }
@@ -1829,16 +1858,16 @@ brandnew.999,999999,999999,
 ";
         let s0 = parse_nettop_csv(raw_t0);
         assert_eq!(s0.len(), 3);
-        assert_eq!(s0.get(&30159), Some(&("io.tailscale.ip".to_string(), 1000, 500)));
-        assert_eq!(s0.get(&42), Some(&("Helper, Main".to_string(), 8000, 2000)));
-
-        let prev: HashMap<u32, (u64, u64)> = s0
-            .into_iter()
-            .map(|(pid, (_, rx, tx))| (pid, (rx, tx)))
-            .collect();
+        for (pid, name, rx, tx) in [
+            (30159, "io.tailscale.ip", 1000, 500),
+            (42, "Helper, Main", 8000, 2000),
+        ] {
+            let item = &s0[&pid];
+            assert_eq!(item.name, name);
+            assert_eq!((item.bytes_in, item.bytes_out), (rx, tx));
+        }
         let s1 = parse_nettop_csv(raw_t1);
-
-        let rates = compute_nettop_rates(&prev, &s1, 4.0);
+        let rates = compute_nettop_rates(&s0, &s1, 4.0);
         // brandnew.999 has no baseline -> skipped; apsd.605 had 0 delta -> skipped.
         assert_eq!(rates.len(), 2);
 
@@ -1878,6 +1907,28 @@ brandnew.999,999999,999999,
         assert!(idle_again.snapshot.network.top_processes.is_empty());
         assert!(col.last_nettop_attempt.is_none());
         assert!(col.prev_nettop.is_empty());
+    }
+
+    #[test]
+    fn traffic_for_pids_outside_the_usage_scan_keeps_its_baseline() {
+        let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut col = MacosCollector::new();
+        // nettop also lists system daemons absent from our UID's usage scan.
+        let pid = i32::MAX as u32;
+        col.prev_nettop = parse_nettop_csv("daemon.2147483647,100,200,");
+        col.scan_processes();
+        let current = parse_nettop_csv("daemon.2147483647,140,220,");
+        let rates = compute_nettop_rates(&col.prev_nettop, &current, 2.0);
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates[0].pid, pid);
+        assert_eq!(rates[0].total_bps, 30);
+
+        let renamed = parse_nettop_csv("other.2147483647,140,220,");
+        assert!(compute_nettop_rates(&col.prev_nettop, &renamed, 2.0).is_empty());
+        let mut reused = current;
+        col.prev_nettop.get_mut(&pid).unwrap().started = Some((10, 123));
+        reused.get_mut(&pid).unwrap().started = Some((11, 0));
+        assert!(compute_nettop_rates(&col.prev_nettop, &reused, 2.0).is_empty());
     }
 
     #[test]

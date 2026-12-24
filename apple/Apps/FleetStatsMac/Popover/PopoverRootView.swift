@@ -25,9 +25,6 @@ struct PopoverRootView: View {
                     store.selectedTab = tab
                     store.selectedWindow = .oneDay
                     store.showingEvents = false
-                    Task {
-                        await store.refreshHistory(for: hostID, window: .oneDay)
-                    }
                 }
             } else {
                 tabSelectorBar
@@ -47,20 +44,22 @@ struct PopoverRootView: View {
         }
         .frame(width: 430, height: 540)
         .background(keyboardShortcuts)
-        .onChange(of: store.selectedHostID) { _, newID in
-            guard let id = newID else { return }
-            store.refreshSnapshot(for: id)
-            Task {
+        .task(id: ChartRequest(host: selectedHost, window: store.selectedWindow,
+                               events: store.showingEvents, visible: store.isShowingDetails)) {
+            guard store.isShowingDetails else { return }
+            if store.showingEvents {
+                await store.refreshAllEvents()
+            } else if let id = selectedHost?.id {
                 await store.refreshHistory(for: id, window: store.selectedWindow)
-                await store.refreshEvents(for: id)
             }
         }
-        .onChange(of: store.selectedWindow) { _, newWindow in
-            guard let id = selectedHost?.id else { return }
-            Task {
-                await store.refreshHistory(for: id, window: newWindow)
-            }
-        }
+    }
+
+    private struct ChartRequest: Equatable {
+        let host: FleetHostConfig?
+        let window: HistoryWindow
+        let events: Bool
+        let visible: Bool
     }
 
     private var fleetHeaderBar: some View {
@@ -236,13 +235,6 @@ private struct AlertsBellButton: View {
     var body: some View {
         Button {
             store.showingEvents.toggle()
-            if store.showingEvents {
-                Task {
-                    for host in store.hosts {
-                        await store.refreshEvents(for: host.id)
-                    }
-                }
-            }
         } label: {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: store.showingEvents ? "bell.fill" : "bell")
@@ -286,6 +278,18 @@ private struct PopoverContentBody: View {
                             title: "Authentication Failed",
                             detail: "Check the bearer token for this host in Settings."
                         )
+                    }
+
+                    if state.summary?.storageDegraded == true {
+                        alertBanner(severity: .warning, title: "History may be incomplete",
+                                    detail: "The agent reported a storage failure or dropped records.")
+                    }
+                    if state.detailsAreStale {
+                        Text(snap.processesScanned == false
+                             ? "Process lists are from the previous scan."
+                             : "Details updated \(Date(timeIntervalSince1970: Double(snap.timestamp) / 1000), style: .relative) ago")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
                     if let hostID = selectedHost?.id {

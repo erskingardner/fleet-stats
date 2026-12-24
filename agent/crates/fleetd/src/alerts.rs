@@ -5,30 +5,28 @@ use crate::model::{
 };
 use crate::storage::Storage;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use tracing::{info, warn};
 
+#[derive(Default)]
 struct RuleTracker {
     breach_since_ms: Option<i64>,
     active_severity: Option<AlertSeverity>,
-    last_notified_ms: i64,
+    last_notification: Option<(i64, AlertSeverity)>,
     triggered_at_ms: i64,
+    announced: bool,
 }
 
-impl Default for RuleTracker {
-    fn default() -> Self {
-        Self {
-            breach_since_ms: None,
-            active_severity: None,
-            last_notified_ms: 0,
-            triggered_at_ms: 0,
-        }
-    }
+pub(crate) struct PendingEvent {
+    pub event: FleetEvent,
+    webhook: bool,
+    rule: Option<String>,
 }
 
 pub struct AlertEngine {
     config: AlertConfig,
     trackers: HashMap<String, RuleTracker>,
+    pending: Vec<PendingEvent>,
     http: OnceLock<reqwest::Client>,
 }
 
@@ -37,6 +35,7 @@ impl AlertEngine {
         Self {
             config,
             trackers: HashMap::new(),
+            pending: Vec::new(),
             http: OnceLock::new(),
         }
     }
@@ -91,11 +90,10 @@ impl AlertEngine {
         &mut self,
         snap: &HostSnapshot,
         oom_events: &[OomEvent],
-        storage: &Arc<Storage>,
-    ) -> (Vec<ActiveAlert>, Vec<FleetEvent>) {
+        storage: &Storage,
+    ) -> Vec<ActiveAlert> {
         let now_ms = snap.timestamp;
         let mut active = Vec::new();
-        let mut emitted = Vec::new();
 
         // 1. CPU sustained rule
         let top_cpu_proc = snap
@@ -112,11 +110,9 @@ impl AlertEngine {
             self.config.cpu_crit_pct,
             self.config.cpu_duration_secs,
             now_ms,
-            &snap.host.hostname,
             top_cpu_proc,
             storage,
             &mut active,
-            &mut emitted,
         );
 
         // 2. Memory & Memory Pressure sustained rule
@@ -134,11 +130,9 @@ impl AlertEngine {
             self.config.mem_crit_pct,
             self.config.mem_duration_secs,
             now_ms,
-            &snap.host.hostname,
             top_mem_proc,
             storage,
             &mut active,
-            &mut emitted,
         );
 
         // 3. Per-volume disk space rules (immediate once crossed, with cooldown)
@@ -154,11 +148,9 @@ impl AlertEngine {
                 self.config.disk_crit_pct,
                 0,
                 now_ms,
-                &snap.host.hostname,
                 Some(format!("{} free", format_bytes(vol.free_bytes))),
                 storage,
                 &mut active,
-                &mut emitted,
             );
         }
 
@@ -169,24 +161,65 @@ impl AlertEngine {
                     Some(name) => format!("OOM Killer Terminated {name}"),
                     None => "Linux OOM Killer Triggered".to_string(),
                 };
-                if let Ok(ev) = storage.insert_event(
-                    now_ms,
-                    EventKind::OomKill,
-                    AlertSeverity::Critical,
-                    Some("oom"),
-                    &title,
-                    &oom.detail,
-                    oom.process_name.as_deref(),
-                    oom.pid,
-                    Some(snap.memory.used_pct),
-                ) {
-                    self.dispatch_webhooks(&snap.host.hostname, &ev);
-                    emitted.push(ev);
-                }
+                self.enqueue(
+                    storage,
+                    PendingEvent {
+                        event: FleetEvent {
+                            id: 0,
+                            timestamp: now_ms,
+                            kind: EventKind::OomKill,
+                            severity: AlertSeverity::Critical,
+                            metric: Some("oom".into()),
+                            title,
+                            detail: oom.detail.clone(),
+                            process_name: oom.process_name.clone(),
+                            process_pid: oom.pid,
+                            value: Some(snap.memory.used_pct),
+                        },
+                        rule: None,
+                        webhook: true,
+                    },
+                );
             }
         }
+        active
+    }
 
-        (active, emitted)
+    fn enqueue(&mut self, storage: &Storage, event: PendingEvent) {
+        if self.pending.len() >= 512 {
+            storage.note_drop();
+            warn!("incident queue full, dropped event");
+            return;
+        }
+        self.pending.push(event);
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The caller publishes only committed IDs. Failed transitions stay ordered even
+    /// if the condition resolves before the next successful transaction.
+    pub fn flush_events(
+        &mut self,
+        storage: &Storage,
+        hostname: &str,
+    ) -> Result<Vec<FleetEvent>, String> {
+        storage.save_with_events(&mut self.pending)?;
+        // Keep trigger and resolution in order after recovery. Even a full
+        // backlog needs only one delivery task per enabled target.
+        self.dispatch_webhooks(hostname, &self.pending);
+        let mut emitted = Vec::with_capacity(self.pending.len());
+        for pending in std::mem::take(&mut self.pending) {
+            let ev = pending.event;
+            if let Some(key) = pending.rule
+                && let Some(tracker) = self.trackers.get_mut(&key)
+            {
+                tracker.last_notification = Some((ev.timestamp, ev.severity));
+            }
+            emitted.push(ev);
+        }
+        Ok(emitted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -200,11 +233,9 @@ impl AlertEngine {
         crit_thresh: f64,
         duration_secs: u64,
         now_ms: i64,
-        hostname: &str,
         top_process: Option<String>,
-        storage: &Arc<Storage>,
+        storage: &Storage,
         active: &mut Vec<ActiveAlert>,
-        emitted: &mut Vec<FleetEvent>,
     ) {
         let desired_severity = if value >= crit_thresh {
             Some((AlertSeverity::Critical, crit_thresh))
@@ -214,9 +245,13 @@ impl AlertEngine {
             None
         };
 
-        let cooldown_ms = (self.config.cooldown_secs as i64) * 1000;
-        let duration_ms = (duration_secs as i64) * 1000;
-        let mut webhook_event: Option<FleetEvent> = None;
+        let cooldown_ms = self
+            .config
+            .cooldown_secs
+            .saturating_mul(1000)
+            .min(i64::MAX as u64) as i64;
+        let duration_ms = duration_secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
+        let mut transition = None;
 
         {
             let tracker = self.trackers.entry(id.to_string()).or_default();
@@ -225,19 +260,29 @@ impl AlertEngine {
                 Some((sev, thresh)) => {
                     let since = *tracker.breach_since_ms.get_or_insert(now_ms);
                     if now_ms - since >= duration_ms {
-                        let escalated = tracker
-                            .active_severity
-                            .map(|prev| sev > prev)
-                            .unwrap_or(true);
-                        let cooldown_elapsed = now_ms - tracker.last_notified_ms >= cooldown_ms;
-
-                        if tracker.active_severity.is_none() {
+                        let escalated = tracker.active_severity.is_some_and(|prev| sev > prev);
+                        let first = tracker.active_severity.is_none();
+                        // Resolution ends the episode, not its cooldown. A more
+                        // severe incident must still be announced, even while
+                        // an earlier warning is waiting for storage to recover.
+                        let due = !tracker.announced
+                            && match self
+                                .pending
+                                .iter()
+                                .rev()
+                                .find(|e| e.rule.as_deref() == Some(id))
+                            {
+                                Some(pending) => sev > pending.event.severity,
+                                None => tracker.last_notification.is_none_or(|(last, previous)| {
+                                    sev > previous || now_ms.saturating_sub(last) >= cooldown_ms
+                                }),
+                            };
+                        if first {
                             tracker.triggered_at_ms = now_ms;
                         }
-
-                        if escalated || (tracker.active_severity.is_none() && cooldown_elapsed) {
-                            tracker.active_severity = Some(sev);
-                            tracker.last_notified_ms = now_ms;
+                        tracker.active_severity = Some(sev);
+                        if escalated || due {
+                            tracker.announced = true;
                             let detail = format!(
                                 "{title} at {:.1}% (threshold {:.0}%){}",
                                 value,
@@ -247,22 +292,22 @@ impl AlertEngine {
                                     .map(|p| format!(" — top: {p}"))
                                     .unwrap_or_default()
                             );
-                            if let Ok(ev) = storage.insert_event(
-                                now_ms,
-                                EventKind::AlertTriggered,
-                                sev,
-                                Some(metric),
-                                title,
-                                &detail,
-                                top_process.as_deref(),
-                                None,
-                                Some(value),
-                            ) {
-                                webhook_event = Some(ev.clone());
-                                emitted.push(ev);
-                            }
-                        } else {
-                            tracker.active_severity = Some(sev);
+                            transition = Some(PendingEvent {
+                                event: FleetEvent {
+                                    id: 0,
+                                    timestamp: now_ms,
+                                    kind: EventKind::AlertTriggered,
+                                    severity: sev,
+                                    metric: Some(metric.into()),
+                                    title: title.into(),
+                                    detail,
+                                    process_name: top_process.clone(),
+                                    process_pid: None,
+                                    value: Some(value),
+                                },
+                                webhook: true,
+                                rule: Some(id.into()),
+                            });
                         }
 
                         let detail = format!(
@@ -288,26 +333,29 @@ impl AlertEngine {
                     }
                 }
                 None => {
-                    // Hysteresis: clear when value drops 3% below warning threshold
-                    if value < (warn_thresh - 3.0).max(0.0) {
-                        if let Some(prev_sev) = tracker.active_severity.take() {
-                            let detail = format!("{title} recovered (now {:.1}%)", value);
-                            if let Ok(ev) = storage.insert_event(
-                                now_ms,
-                                EventKind::AlertResolved,
-                                AlertSeverity::Info,
-                                Some(metric),
-                                &format!("Resolved: {title}"),
-                                &detail,
-                                None,
-                                None,
-                                Some(value),
-                            ) {
-                                if prev_sev >= AlertSeverity::Critical {
-                                    webhook_event = Some(ev.clone());
-                                }
-                                emitted.push(ev);
-                            }
+                    // Pending breaches require consecutive samples. Only established
+                    // alerts get a recovery band.
+                    if tracker.active_severity.is_none() || value < (warn_thresh - 3.0).max(0.0) {
+                        if let Some(prev_sev) = tracker.active_severity.take()
+                            && tracker.announced
+                        {
+                            tracker.announced = false;
+                            transition = Some(PendingEvent {
+                                event: FleetEvent {
+                                    id: 0,
+                                    timestamp: now_ms,
+                                    kind: EventKind::AlertResolved,
+                                    severity: AlertSeverity::Info,
+                                    metric: Some(metric.into()),
+                                    title: format!("Resolved: {title}"),
+                                    detail: format!("{title} recovered (now {:.1}%)", value),
+                                    process_name: None,
+                                    process_pid: None,
+                                    value: Some(value),
+                                },
+                                webhook: prev_sev >= AlertSeverity::Critical,
+                                rule: None,
+                            });
                         }
                         tracker.breach_since_ms = None;
                     } else if let Some(sev) = tracker.active_severity {
@@ -327,28 +375,38 @@ impl AlertEngine {
             }
         }
 
-        if let Some(ev) = webhook_event {
-            self.dispatch_webhooks(hostname, &ev);
+        if let Some(ev) = transition {
+            self.enqueue(storage, ev);
         }
     }
 
-    fn dispatch_webhooks(&self, hostname: &str, event: &FleetEvent) {
+    fn dispatch_webhooks(&self, hostname: &str, pending: &[PendingEvent]) {
         for target in &self.config.webhooks {
             if !target.enabled {
                 continue;
             }
-            if event.kind != EventKind::AlertResolved && event.severity < target.min_severity {
+            let events: Vec<_> = pending
+                .iter()
+                .filter(|p| {
+                    p.webhook
+                        && (p.event.kind == EventKind::AlertResolved
+                            || p.event.severity >= target.min_severity)
+                })
+                .map(|p| p.event.clone())
+                .collect();
+            if events.is_empty() {
                 continue;
             }
             let client = self.http_client().clone();
             let target = target.clone();
             let host = hostname.to_string();
-            let ev = event.clone();
             tokio::spawn(async move {
-                if let Err(err) = send_webhook(&client, &target, &host, &ev).await {
-                    warn!(webhook = %target.name, error = %err, "failed sending alert webhook");
-                } else {
-                    info!(webhook = %target.name, event = %ev.title, "dispatched alert webhook");
+                for ev in events {
+                    if let Err(err) = send_webhook(&client, &target, &host, &ev).await {
+                        warn!(webhook = %target.name, event_id = ev.id, error = %err, "failed sending alert webhook");
+                    } else {
+                        info!(webhook = %target.name, event_id = ev.id, "dispatched alert webhook");
+                    }
                 }
             });
         }

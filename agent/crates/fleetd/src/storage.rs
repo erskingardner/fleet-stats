@@ -1,16 +1,28 @@
+use crate::alerts::PendingEvent;
 use crate::model::{
     AlertSeverity, EventKind, FleetEvent, HistoryPoint, HistoryResponse, HostSnapshot,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::warn;
 
 /// How often `last_seen_ms` is saved.
 const HEARTBEAT_MS: i64 = 60_000;
 
+// At the minimum one-second interval this retains five minutes through a write outage.
+const MAX_PENDING: usize = 300;
+
 pub struct Storage {
+    /// Event IDs are unique only within one SQLite database.
+    pub event_store_id: String,
+    reader: Mutex<Connection>,
+    week: Mutex<Option<(u64, i64, HistoryResponse)>>,
+    revision: AtomicU64,
+    failed: AtomicBool,
+    dropped: AtomicU64,
+    incomplete_shutdown: AtomicBool,
     conn: Mutex<Connection>,
     unsaved: Mutex<Vec<HistoryPoint>>,
     stopping: AtomicBool,
@@ -39,7 +51,7 @@ impl Storage {
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -1024;
-            PRAGMA busy_timeout = 5000;
+            PRAGMA busy_timeout = 600;
 
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
@@ -96,7 +108,39 @@ impl Storage {
         )
         .map_err(|e| format!("failed initializing schema: {e}"))?;
 
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES ('event_store_id', ?1)",
+            params![format!("{:032x}", rand::random::<u128>())],
+        )
+        .map_err(|e| format!("failed initializing event store ID: {e}"))?;
+        let event_store_id = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='event_store_id'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("failed reading event store ID: {e}"))?;
+
+        let reader = Connection::open(path).map_err(|e| e.to_string())?;
+        reader
+            .execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA busy_timeout=600;")
+            .map_err(|e| e.to_string())?;
+        let incomplete = conn
+            .query_row("SELECT value FROM meta WHERE key='flush_failed'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some("1");
         Ok(Self {
+            event_store_id,
+            reader: Mutex::new(reader),
+            week: Mutex::new(None),
+            revision: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
+            incomplete_shutdown: AtomicBool::new(incomplete),
             conn: Mutex::new(conn),
             unsaved: Mutex::new(Vec::new()),
             stopping: AtomicBool::new(false),
@@ -114,26 +158,30 @@ impl Storage {
         boot_id: &str,
         now_ms: i64,
     ) -> Result<Option<FleetEvent>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut writer = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = writer.transaction().map_err(|e| e.to_string())?;
         let prev_boot: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key = 'boot_id'", [], |r| {
                 r.get(0)
             })
-            .ok();
+            .optional()
+            .map_err(|e| e.to_string())?;
         let prev_clean: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = 'clean_shutdown'",
                 [],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()
+            .map_err(|e| e.to_string())?;
         let prev_seen: Option<i64> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = 'last_seen_ms'",
                 [],
                 |r| r.get::<_, String>(0),
             )
-            .ok()
+            .optional()
+            .map_err(|e| e.to_string())?
             .and_then(|s| s.parse().ok());
 
         conn.execute(
@@ -194,8 +242,8 @@ impl Storage {
                     "System rebooted unexpectedly since last fleetd heartbeat.".to_string()
                 };
 
-                drop(conn);
-                let ev = self.insert_event(
+                let ev = Self::insert_event_on(
+                    &conn,
                     now_ms,
                     EventKind::UnexpectedReboot,
                     AlertSeverity::Critical,
@@ -206,77 +254,136 @@ impl Storage {
                     None,
                     None,
                 )?;
+                conn.commit().map_err(|e| e.to_string())?;
                 return Ok(Some(ev));
             }
         }
 
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(None)
     }
 
-    /// The sampler goes on until the process ends, so from now on no sample waits in memory.
-    pub fn mark_clean_shutdown(&self) {
-        // Set first, so that a sample which just misses this save is saved on its own.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+    pub fn degraded(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+            || self.dropped() > 0
+            || self.incomplete_shutdown.load(Ordering::Relaxed)
+    }
+
+    pub fn note_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The process stopped intentionally even if history could not be flushed.
+    /// Keep a separate durable warning so this is not mistaken for a host crash.
+    pub fn mark_clean_shutdown(&self, events_saved: bool) -> Result<(), String> {
         self.stopping.store(true, Ordering::Relaxed);
-        if let Err(e) = self.save_samples() {
-            warn!(error = %e, "failed saving the last samples");
+        let saved = self.save_samples();
+        let incomplete = saved.is_err() || !events_saved || self.dropped() > 0;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES ('clean_shutdown','1'),('flush_failed',?1)",
+            [if incomplete { "1" } else { "0" }],
+        ).map_err(|e| e.to_string())?;
+        saved?;
+        if incomplete {
+            return Err("agent stopped with incomplete telemetry".into());
         }
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('clean_shutdown', '1')",
-                [],
-            );
-        }
+        Ok(())
     }
 
-    /// Adds a sample to the history. Unless `save_now` or the agent is stopping, it stays in memory until
-    /// the next `save_samples`.
     pub fn record_snapshot(&self, snap: &HostSnapshot, save_now: bool) -> Result<(), String> {
-        self.unsaved.lock().map_err(|e| e.to_string())?.push(snap.into());
-        if save_now || self.stopping.load(Ordering::Relaxed) { self.save_samples() } else { Ok(()) }
+        {
+            let mut queue = self.unsaved.lock().map_err(|e| e.to_string())?;
+            if queue.len() == MAX_PENDING {
+                queue.remove(0);
+                self.note_drop();
+                warn!("history queue full, dropped oldest point");
+            }
+            queue.push(snap.into());
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        if save_now || self.stopping.load(Ordering::Relaxed) {
+            self.save_samples()
+        } else {
+            Ok(())
+        }
     }
 
-    /// Saves the samples that are still only in memory.
     pub fn save_samples(&self) -> Result<(), String> {
-        // Locked until they are in the database, so that a query cannot miss them in between.
-        let mut unsaved = self.unsaved.lock().map_err(|e| e.to_string())?;
-        let samples = std::mem::take(&mut *unsaved);
+        self.save_with_events(&mut [])
+    }
 
+    pub fn save_with_events(&self, events: &mut [PendingEvent]) -> Result<(), String> {
+        let saved = self.commit_pending(events);
+        self.failed.store(saved.is_err(), Ordering::Relaxed);
+        saved
+    }
+
+    fn commit_pending(&self, events: &mut [PendingEvent]) -> Result<(), String> {
+        let mut samples = self.unsaved.lock().map_err(|e| e.to_string())?;
+        if samples.is_empty() && events.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed starting snapshot tx: {e}"))?;
+        for pending in events {
+            let ev = &mut pending.event;
+            ev.id = Self::insert_event_on(
+                &tx,
+                ev.timestamp,
+                ev.kind,
+                ev.severity,
+                ev.metric.as_deref(),
+                &ev.title,
+                &ev.detail,
+                ev.process_name.as_deref(),
+                ev.process_pid,
+                ev.value,
+            )?
+            .id;
+        }
         if let Some(latest) = samples.last() {
-            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let mut last_bucket = self.last_rollup_bucket.lock().map_err(|e| e.to_string())?;
             let mut last_prune = self.last_prune_ms.lock().map_err(|e| e.to_string())?;
             let mut newest_bucket = *last_bucket;
-            let should_prune = latest.timestamp - *last_prune >= HEARTBEAT_MS;
+            let heartbeat = latest.timestamp;
+            let should_prune = heartbeat - *last_prune >= HEARTBEAT_MS;
 
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|e| format!("failed starting snapshot tx: {e}"))?;
-
-            for sample in &samples {
+            for sample in samples.iter() {
                 let mut stmt = tx
                     .prepare_cached(
-                        "INSERT OR REPLACE INTO samples_raw (
+                        "INSERT INTO samples_raw (
                             ts, cpu_pct, mem_used_pct, mem_pressure_pct, swap_used_pct,
                             disk_primary_pct, disk_read_bps, disk_write_bps,
                             net_up_bps, net_down_bps, top_cpu_proc, top_mem_proc
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(ts) DO NOTHING",
                     )
                     .map_err(|e| format!("failed preparing raw sample insert: {e}"))?;
-                stmt.execute(params![
-                    sample.timestamp,
-                    sample.cpu_pct,
-                    sample.mem_used_pct,
-                    sample.mem_pressure_pct,
-                    sample.swap_used_pct,
-                    sample.disk_primary_pct,
-                    sample.disk_read_bps as i64,
-                    sample.disk_write_bps as i64,
-                    sample.net_up_bps as i64,
-                    sample.net_down_bps as i64,
-                    sample.top_cpu_proc,
-                    sample.top_mem_proc,
-                ])
-                .map_err(|e| format!("failed inserting raw sample: {e}"))?;
+                let inserted = stmt
+                    .execute(params![
+                        sample.timestamp,
+                        sample.cpu_pct,
+                        sample.mem_used_pct,
+                        sample.mem_pressure_pct,
+                        sample.swap_used_pct,
+                        sample.disk_primary_pct,
+                        sample.disk_read_bps as i64,
+                        sample.disk_write_bps as i64,
+                        sample.net_up_bps as i64,
+                        sample.net_down_bps as i64,
+                        sample.top_cpu_proc,
+                        sample.top_mem_proc,
+                    ])
+                    .map_err(|e| format!("failed inserting raw sample: {e}"))?;
+
+                if inserted == 0 {
+                    continue;
+                }
 
                 // Update 1-minute rollup bucket incrementally. A sample that did not look at the
                 // processes has no names, so the bucket keeps the ones it has.
@@ -331,37 +438,38 @@ impl Storage {
             if should_prune {
                 let raw_cutoff = latest.timestamp - self.raw_retention_ms;
                 let rollup_cutoff = latest.timestamp - self.rollup_retention_ms;
-                let _ = tx
-                    .prepare_cached(
-                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_seen_ms', ?1)",
-                    )
-                    .and_then(|mut s| s.execute(params![latest.timestamp.to_string()]));
-                let _ = tx
-                    .prepare_cached("DELETE FROM samples_raw WHERE ts < ?1")
-                    .and_then(|mut s| s.execute(params![raw_cutoff]));
-                let _ = tx
-                    .prepare_cached("DELETE FROM samples_1m WHERE bucket_ts < ?1")
-                    .and_then(|mut s| s.execute(params![rollup_cutoff]));
-                let _ = tx
-                    .prepare_cached("DELETE FROM events WHERE ts < ?1")
-                    .and_then(|mut s| s.execute(params![rollup_cutoff]));
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_seen_ms', ?1)",
+                    [latest.timestamp.to_string()],
+                )
+                .map_err(|e| e.to_string())?;
+                for (sql, cutoff) in [
+                    ("DELETE FROM samples_raw WHERE ts < ?1", raw_cutoff),
+                    ("DELETE FROM samples_1m WHERE bucket_ts < ?1", rollup_cutoff),
+                    ("DELETE FROM events WHERE ts < ?1", rollup_cutoff),
+                ] {
+                    tx.execute(sql, [cutoff]).map_err(|e| e.to_string())?;
+                }
             }
 
             tx.commit()
                 .map_err(|e| format!("failed committing snapshot tx: {e}"))?;
 
+            samples.clear();
             *last_bucket = newest_bucket;
             if should_prune {
-                *last_prune = latest.timestamp;
+                *last_prune = heartbeat;
             }
+        } else {
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn insert_event(
-        &self,
+    fn insert_event_on(
+        conn: &Connection,
         ts: i64,
         kind: EventKind,
         severity: AlertSeverity,
@@ -381,7 +489,6 @@ impl Storage {
             .trim_matches('"')
             .to_string();
 
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO events (ts, kind, severity, metric, title, detail, process_name, process_pid, value)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -415,102 +522,147 @@ impl Storage {
     }
 
     pub fn query_history(&self, window: &str, now_ms: i64) -> Result<HistoryResponse, String> {
-        let (duration_ms, use_raw, resolution_secs) = match window {
-            "15m" => (15 * 60_000_i64, true, 2),
-            "1h" => (3_600_000_i64, true, 10),
-            "6h" => (6 * 3_600_000_i64, false, 60),
-            "24h" => (24 * 3_600_000_i64, false, 180),
-            "7d" => (7 * 86_400_000_i64, false, 900),
-            _ => (3_600_000_i64, true, 10),
+        let (duration_ms, raw) = match window {
+            "15m" => (900_000, true),
+            "6h" => (6 * 3_600_000, false),
+            "24h" => (86_400_000, false),
+            "7d" => (7 * 86_400_000, false),
+            _ => (3_600_000, true),
         };
         let since = now_ms - duration_ms;
-        if let Err(e) = self.save_samples() {
-            warn!(error = %e, "failed saving the latest samples");
+        let mut reader = self.reader.lock().map_err(|e| e.to_string())?;
+        // A single reader serializes identical simultaneous week requests. Cache only the
+        // downsampled result and expire on the next sample or window boundary.
+        let cache_key = (
+            self.revision.load(Ordering::Relaxed),
+            since.div_euclid(60_000),
+        );
+        if window == "7d"
+            && let Some((revision, minute, result)) =
+                self.week.lock().map_err(|e| e.to_string())?.as_ref()
+            && (*revision, *minute) == cache_key
+        {
+            return Ok(result.clone());
         }
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
 
-        let mut raw_points: Vec<HistoryPoint> = if use_raw {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT ts, cpu_pct, mem_used_pct, mem_pressure_pct, swap_used_pct,
-                            disk_primary_pct, disk_read_bps, disk_write_bps,
-                            net_up_bps, net_down_bps, top_cpu_proc, top_mem_proc
-                     FROM samples_raw WHERE ts >= ?1 ORDER BY ts ASC",
-                )
+        // Pin a WAL snapshot before releasing the queue. A concurrent commit can then
+        // neither hide points nor make us count the pending batch twice.
+        let (tx, pending) = {
+            let queue = self.unsaved.lock().map_err(|e| e.to_string())?;
+            let tx = reader.transaction().map_err(|e| e.to_string())?;
+            tx.query_row("SELECT count(*) FROM meta", [], |_| Ok(()))
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![since], |r| {
-                    let cpu: f64 = r.get(1)?;
-                    let mem: f64 = r.get(2)?;
-                    Ok(HistoryPoint {
-                        timestamp: r.get(0)?,
-                        cpu_pct: cpu,
-                        cpu_max_pct: cpu,
-                        mem_used_pct: mem,
-                        mem_max_pct: mem,
-                        mem_pressure_pct: r.get(3)?,
-                        swap_used_pct: r.get(4)?,
-                        disk_primary_pct: r.get(5)?,
-                        disk_read_bps: r.get::<_, i64>(6)?.max(0) as u64,
-                        disk_write_bps: r.get::<_, i64>(7)?.max(0) as u64,
-                        net_up_bps: r.get::<_, i64>(8)?.max(0) as u64,
-                        net_down_bps: r.get::<_, i64>(9)?.max(0) as u64,
-                        top_cpu_proc: r.get(10)?,
-                        top_mem_proc: r.get(11)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            rows.filter_map(Result::ok).collect()
-        } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT bucket_ts, cpu_avg, cpu_max, mem_avg, mem_max, mem_pressure_max,
-                            swap_max, disk_primary_max, disk_read_bps, disk_write_bps,
-                            net_up_bps, net_down_bps, top_cpu_proc, top_mem_proc
-                     FROM samples_1m WHERE bucket_ts >= ?1 ORDER BY bucket_ts ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![since], |r| {
-                    Ok(HistoryPoint {
-                        timestamp: r.get(0)?,
-                        cpu_pct: r.get(1)?,
-                        cpu_max_pct: r.get(2)?,
-                        mem_used_pct: r.get(3)?,
-                        mem_max_pct: r.get(4)?,
-                        mem_pressure_pct: r.get(5)?,
-                        swap_used_pct: r.get(6)?,
-                        disk_primary_pct: r.get(7)?,
-                        disk_read_bps: r.get::<_, i64>(8)?.max(0) as u64,
-                        disk_write_bps: r.get::<_, i64>(9)?.max(0) as u64,
-                        net_up_bps: r.get::<_, i64>(10)?.max(0) as u64,
-                        net_down_bps: r.get::<_, i64>(11)?.max(0) as u64,
-                        top_cpu_proc: r.get(12)?,
-                        top_mem_proc: r.get(13)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            rows.filter_map(Result::ok).collect()
+            (tx, queue.clone())
         };
-
-        // Downsample to at most ~240 points so charts stay crisp and fast over mobile/Tailscale
-        if raw_points.len() > 240 {
-            raw_points = downsample_points(&raw_points, 240);
+        let sql = if raw {
+            "SELECT ts, cpu_pct, cpu_pct, mem_used_pct, mem_used_pct, mem_pressure_pct, swap_used_pct,
+                    disk_primary_pct, disk_read_bps, disk_write_bps, net_up_bps, net_down_bps,
+                    top_cpu_proc, top_mem_proc, 1 FROM samples_raw WHERE ts >= ?1 ORDER BY ts"
+        } else {
+            "SELECT bucket_ts, cpu_avg, cpu_max, mem_avg, mem_max, mem_pressure_max, swap_max,
+                    disk_primary_max, disk_read_bps, disk_write_bps, net_up_bps, net_down_bps,
+                    top_cpu_proc, top_mem_proc, sample_count FROM samples_1m
+                    WHERE bucket_ts >= ?1 ORDER BY bucket_ts"
+        };
+        let mut points = Vec::new();
+        let mut count = 0;
+        {
+            let mut stmt = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([since], |r| {
+                    Ok((
+                        HistoryPoint {
+                            timestamp: r.get(0)?,
+                            cpu_pct: r.get(1)?,
+                            cpu_max_pct: r.get(2)?,
+                            mem_used_pct: r.get(3)?,
+                            mem_max_pct: r.get(4)?,
+                            mem_pressure_pct: r.get(5)?,
+                            swap_used_pct: r.get(6)?,
+                            disk_primary_pct: r.get(7)?,
+                            disk_read_bps: r.get::<_, i64>(8)?.max(0) as u64,
+                            disk_write_bps: r.get::<_, i64>(9)?.max(0) as u64,
+                            net_up_bps: r.get::<_, i64>(10)?.max(0) as u64,
+                            net_down_bps: r.get::<_, i64>(11)?.max(0) as u64,
+                            top_cpu_proc: r.get(12)?,
+                            top_mem_proc: r.get(13)?,
+                        },
+                        r.get::<_, i64>(14)? as u64,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (point, n) = row.map_err(|e| e.to_string())?;
+                count = n;
+                points.push(point);
+            }
         }
-
-        Ok(HistoryResponse {
+        let mut seen = std::collections::HashSet::new();
+        let mut exists = tx
+            .prepare_cached("SELECT 1 FROM samples_raw WHERE ts=?1")
+            .map_err(|e| e.to_string())?;
+        for mut p in pending {
+            if p.timestamp < since
+                || !seen.insert(p.timestamp)
+                || exists.exists([p.timestamp]).map_err(|e| e.to_string())?
+            {
+                continue;
+            }
+            if raw {
+                points.push(p);
+            } else {
+                p.timestamp = p.timestamp / 60_000 * 60_000;
+                if p.timestamp < since {
+                    continue;
+                }
+                if let Some(last) = points.last_mut() {
+                    if p.timestamp < last.timestamp {
+                        continue;
+                    }
+                    if p.timestamp == last.timestamp {
+                        merge_minute(last, count, &p);
+                        count += 1;
+                        continue;
+                    }
+                }
+                points.push(p);
+                count = 1;
+            }
+        }
+        if raw {
+            points.sort_by_key(|p| p.timestamp);
+        }
+        if points.len() > 240 {
+            points = downsample_points(&points, 240);
+        }
+        let mut gaps: Vec<_> = points
+            .windows(2)
+            .map(|p| p[1].timestamp - p[0].timestamp)
+            .collect();
+        let resolution_secs = if gaps.is_empty() {
+            if raw { 2 } else { 60 }
+        } else {
+            let mid = gaps.len() / 2;
+            ((*gaps.select_nth_unstable(mid).1 as u64 + 500) / 1000).max(1)
+        };
+        let result = HistoryResponse {
             window: window.to_string(),
             resolution_secs,
-            points: raw_points,
-        })
+            points,
+        };
+        if window == "7d" {
+            *self.week.lock().map_err(|e| e.to_string())? =
+                Some((cache_key.0, cache_key.1, result.clone()));
+        }
+        Ok(result)
     }
 
     pub fn query_events(&self, limit: usize) -> Result<Vec<FleetEvent>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.reader.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, kind, severity, metric, title, detail, process_name, process_pid, value
-                 FROM events ORDER BY ts DESC LIMIT ?1",
+                 FROM events ORDER BY ts DESC, id DESC LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
 
@@ -537,8 +689,32 @@ impl Storage {
             })
             .map_err(|e| e.to_string())?;
 
-        Ok(rows.filter_map(Result::ok).collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())
     }
+}
+
+/// Match the incremental SQLite upsert, including integer rounding and peak attribution.
+fn merge_minute(b: &mut HistoryPoint, n: u64, p: &HistoryPoint) {
+    let mean = |a: f64, v: f64| (a * n as f64 + v) / (n + 1) as f64;
+    let rate = |a: u64, v: u64| ((a as u128 * n as u128 + v as u128) / (n + 1) as u128) as u64;
+    if (p.cpu_pct >= b.cpu_max_pct || b.top_cpu_proc.is_none()) && p.top_cpu_proc.is_some() {
+        b.top_cpu_proc.clone_from(&p.top_cpu_proc);
+    }
+    if (p.mem_used_pct >= b.mem_max_pct || b.top_mem_proc.is_none()) && p.top_mem_proc.is_some() {
+        b.top_mem_proc.clone_from(&p.top_mem_proc);
+    }
+    b.cpu_pct = mean(b.cpu_pct, p.cpu_pct);
+    b.cpu_max_pct = b.cpu_max_pct.max(p.cpu_pct);
+    b.mem_used_pct = mean(b.mem_used_pct, p.mem_used_pct);
+    b.mem_max_pct = b.mem_max_pct.max(p.mem_used_pct);
+    b.mem_pressure_pct = b.mem_pressure_pct.max(p.mem_pressure_pct);
+    b.swap_used_pct = b.swap_used_pct.max(p.swap_used_pct);
+    b.disk_primary_pct = b.disk_primary_pct.max(p.disk_primary_pct);
+    b.disk_read_bps = rate(b.disk_read_bps, p.disk_read_bps);
+    b.disk_write_bps = rate(b.disk_write_bps, p.disk_write_bps);
+    b.net_up_bps = rate(b.net_up_bps, p.net_up_bps);
+    b.net_down_bps = rate(b.net_down_bps, p.net_down_bps);
 }
 
 fn downsample_points(points: &[HistoryPoint], target: usize) -> Vec<HistoryPoint> {
@@ -659,6 +835,7 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
+            storage_degraded: false,
             processes_scanned: true,
         }
     }
@@ -763,7 +940,11 @@ mod tests {
         );
         assert_eq!(names("6h"), [both("before"), both("last")], "one name per minute");
 
-        let reboot = st.check_boot_and_record_startup("boot-2", t0 + 90_000).unwrap().unwrap();
+        st.save_samples().unwrap();
+        let reboot = st
+            .check_boot_and_record_startup("boot-2", t0 + 90_000)
+            .unwrap()
+            .unwrap();
         assert!(
             reboot.detail.ends_with("80.0% (top process 6 s earlier: before)"),
             "{}",
@@ -771,5 +952,139 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_transactions_retain_the_batch_and_reads_never_flush_it() {
+        let dir = std::env::temp_dir().join(format!("fleetd-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("test.db");
+        let st = Storage::open(&path, 2, 7).unwrap();
+        let other = Connection::open(&path).unwrap();
+        let t = 1_700_000_000_000;
+        for i in 0..4 {
+            st.record_snapshot(&sample_snapshot(t + i * 2000, (i * 10) as f64, 42.), false)
+                .unwrap();
+        }
+        let count = || {
+            other
+                .query_row("SELECT count(*) FROM samples_raw", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let verify = || {
+            assert!(st.degraded());
+            assert_eq!(st.query_history("15m", t + 8000).unwrap().points.len(), 4);
+            assert_eq!(
+                st.query_history("6h", t + 8000).unwrap().points[0].cpu_pct,
+                15.
+            );
+            assert_eq!(count(), 0);
+        };
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(
+            st.save_samples()
+                .unwrap_err()
+                .contains("failed starting snapshot tx")
+        );
+        verify();
+        other
+            .execute_batch(
+                "ROLLBACK;
+            CREATE TRIGGER fail BEFORE INSERT ON samples_raw WHEN NEW.cpu_pct=20
+            BEGIN SELECT RAISE(ABORT,'middle insert'); END;",
+            )
+            .unwrap();
+        assert!(st.save_samples().unwrap_err().contains("middle insert"));
+        verify();
+        other.execute_batch("DROP TRIGGER fail").unwrap();
+        st.conn.lock().unwrap().execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TABLE invalid(id INTEGER REFERENCES events(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail AFTER INSERT ON samples_raw BEGIN INSERT INTO invalid VALUES(99); END;").unwrap();
+        assert!(st.save_samples().unwrap_err().contains("committing"));
+        verify();
+        other.execute_batch("DROP TRIGGER fail").unwrap();
+        st.save_samples().unwrap();
+        st.save_samples().unwrap();
+        assert!(!st.degraded());
+        assert_eq!(count(), 4);
+        assert_eq!(
+            other
+                .query_row("select sum(sample_count) from samples_1m", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn week_cache_tracks_pending_peaks_and_actual_spacing() {
+        let dir = std::env::temp_dir().join(format!("fleetd-test-{}", uuid::Uuid::new_v4()));
+        let st = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
+        let start = 1_700_000_040_000;
+        for i in 0..250 {
+            st.record_snapshot(&sample_snapshot(start + i * 60_000, 10., 50.), false)
+                .unwrap();
+        }
+        st.save_samples().unwrap();
+        let now = start + 249 * 60_000 + 2_000;
+        let old = st.query_history("7d", now).unwrap();
+        assert_eq!(old.resolution_secs, 120);
+        let mut peak = sample_snapshot(now, 98., 88.);
+        peak.cpu.top_processes[0].name = "peak".into();
+        st.record_snapshot(&peak, false).unwrap();
+        let check = || {
+            let recent = st.query_history("7d", now).unwrap();
+            let point = recent.points.last().unwrap();
+            assert_eq!(recent.points.len(), 125);
+            assert_eq!(point.cpu_pct, 32.);
+            assert_eq!(point.cpu_max_pct, 98.);
+            assert_eq!(point.top_cpu_proc.as_deref(), Some("peak"));
+        };
+        check();
+        st.save_samples().unwrap();
+        *st.week.lock().unwrap() = None;
+        check();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn queue_is_bounded_and_incomplete_stop_is_distinct_from_reboot() {
+        let dir = std::env::temp_dir().join(format!("fleetd-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("test.db");
+        let st = Storage::open(&path, 2, 7).unwrap();
+        let t = 1_700_000_000_000;
+        st.check_boot_and_record_startup("first", t).unwrap();
+        for i in 0..=MAX_PENDING {
+            st.record_snapshot(&sample_snapshot(t + i as i64 * 2000, 40., 42.), false)
+                .unwrap();
+        }
+        assert_eq!(st.dropped(), 1);
+        assert_eq!(st.unsaved.lock().unwrap().len(), MAX_PENDING);
+        let live = st.query_history("15m", t + 601000).unwrap();
+        assert_eq!(live.resolution_secs, 4);
+        st.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE INSERT ON samples_raw
+            BEGIN SELECT RAISE(ABORT,'no space'); END;",
+            )
+            .unwrap();
+        assert!(
+            st.mark_clean_shutdown(true)
+                .unwrap_err()
+                .contains("no space")
+        );
+        drop(st);
+        let next = Storage::open(&path, 2, 7).unwrap();
+        assert!(next.degraded());
+        assert!(
+            next.check_boot_and_record_startup("second", t + 700000)
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

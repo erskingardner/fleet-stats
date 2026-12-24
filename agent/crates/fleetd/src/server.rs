@@ -1,8 +1,6 @@
 use crate::alerts::{AlertEngine, validate_alert_config};
 use crate::config::{AgentConfig, is_allowed_host_header, is_allowed_peer_ip};
-use crate::model::{
-    AlertConfig, EventsResponse, HealthResponse, HostSnapshot, StreamMessage,
-};
+use crate::model::{AlertConfig, EventsResponse, HealthResponse, HostSnapshot, StreamMessage};
 use crate::storage::Storage;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -70,7 +68,81 @@ impl BroadcastEvent {
     }
 }
 
+/// A short renewable interest in usage or traffic. Sequence numbers prevent an
+/// in-flight renewal from undoing a later tab change or close.
+#[derive(Deserialize, Default)]
+struct DetailQuery {
+    detail: Option<String>,
+    viewer: Option<String>,
+    seq: Option<u64>,
+}
+
+#[derive(Default)]
+struct Viewers(
+    std::collections::HashMap<String, (u64, u64, Option<crate::collector::ProcessScan>)>,
+);
+
+impl Viewers {
+    fn update(&mut self, q: DetailQuery, now: u64, ttl: u64) -> bool {
+        use crate::collector::ProcessScan::*;
+        let interest = match q.detail.as_deref() {
+            Some("usage") => Some(Usage),
+            Some("network") => Some(UsageAndTraffic),
+            Some("closed") => None,
+            _ => return false,
+        };
+        let (Some(key), Some(seq)) = (q.viewer, q.seq) else {
+            return false;
+        };
+        if key.is_empty() || key.len() > 64 {
+            return false;
+        }
+        self.0.retain(|_, (_, expiry, _)| *expiry > now);
+        if self.0.len() >= 128 && !self.0.contains_key(&key) {
+            return false;
+        }
+        if self.0.get(&key).is_none_or(|(last, ..)| seq > *last) {
+            self.0.insert(key, (seq, now.saturating_add(ttl), interest));
+        }
+        true
+    }
+
+    fn demand(&mut self, now: u64) -> crate::collector::ProcessScan {
+        use crate::collector::ProcessScan::*;
+        self.0.retain(|_, (_, expiry, _)| *expiry > now);
+        let mut demand = Skip;
+        for (_, _, kind) in self.0.values() {
+            match kind {
+                Some(UsageAndTraffic) => return UsageAndTraffic,
+                Some(Usage) => demand = Usage,
+                _ => {}
+            }
+        }
+        demand
+    }
+}
+
+pub struct Runtime {
+    viewers: std::sync::Mutex<Viewers>,
+    db_slots: Arc<Semaphore>,
+    pub shutdown: tokio::sync::watch::Sender<bool>,
+    pub sampled_at: AtomicU64,
+    pub sampler_errors: AtomicU64,
+}
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            viewers: Default::default(),
+            db_slots: Arc::new(Semaphore::new(2)),
+            shutdown: tokio::sync::watch::channel(false).0,
+            sampled_at: AtomicU64::new(0),
+            sampler_errors: AtomicU64::new(0),
+        }
+    }
+}
+
 pub struct AppState {
+    pub runtime: Runtime,
     pub config: RwLock<AgentConfig>,
     pub config_path: PathBuf,
     pub latest_snapshot: RwLock<Option<Arc<HostSnapshot>>>,
@@ -87,6 +159,36 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn demand(&self) -> crate::collector::ProcessScan {
+        self.runtime
+            .viewers
+            .lock()
+            .unwrap()
+            .demand(self.monotonic_ms())
+    }
+
+    // Acquire before spawning. A slow reader cannot occupy a runtime worker or
+    // cause an unbounded number of blocking threads to wait on SQLite.
+    async fn read_db<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Storage) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let permit = self
+            .runtime
+            .db_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            read(&storage)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     pub fn new_sse_semaphore() -> Arc<Semaphore> {
         Arc::new(Semaphore::new(MAX_SSE_CLIENTS))
     }
@@ -239,12 +341,29 @@ async fn bearer_auth(
 }
 
 async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let interval = state.config.read().await.sample_interval_secs.max(1);
+    let age = state
+        .monotonic_ms()
+        .saturating_sub(state.runtime.sampled_at.load(Ordering::Acquire));
+    let degraded = state.storage.degraded();
     let snap = state.latest_snapshot.read().await.clone();
     match snap {
         Some(s) => (
             StatusCode::OK,
             Json(HealthResponse {
-                status: "ok".to_string(),
+                sample_interval_secs: interval,
+                sample_age_ms: age,
+                sampler_errors: state.runtime.sampler_errors.load(Ordering::Relaxed),
+                dropped_records: state.storage.dropped(),
+                storage_degraded: degraded,
+                status: if age > interval.saturating_mul(3000).max(10_000) {
+                    "stale"
+                } else if degraded {
+                    "degraded"
+                } else {
+                    "ok"
+                }
+                .into(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 hostname: s.host.hostname.clone(),
                 os: s.host.os,
@@ -266,10 +385,32 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
-async fn get_snapshot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state
-        .last_snapshot_req_ms
-        .store(state.monotonic_ms().saturating_add(1), Ordering::Relaxed);
+async fn get_snapshot(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DetailQuery>,
+    method: axum::http::Method,
+) -> Response {
+    let now = state.monotonic_ms();
+    if q.detail.is_some() {
+        let ttl = state
+            .config
+            .read()
+            .await
+            .sample_interval_secs
+            .max(1)
+            .saturating_mul(3_000);
+        if !state.runtime.viewers.lock().unwrap().update(q, now, ttl) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        // Renew interest without serializing a duplicate of an SSE full frame.
+        if method == axum::http::Method::HEAD {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    } else {
+        state
+            .last_snapshot_req_ms
+            .store(now.saturating_add(1), Ordering::Relaxed);
+    }
     let snap = state.latest_snapshot.read().await.clone();
     match snap {
         Some(s) => (StatusCode::OK, Json(s.as_ref())).into_response(),
@@ -324,15 +465,24 @@ async fn get_stream(
         ))
     }));
 
-    let live_stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(msg) => Some(Ok::<Event, Infallible>(
-            Event::default().event(msg.event).data(msg.data.as_ref()),
-        )),
-        Err(_) => None,
-    });
+    // A lag gap forces a reconnect and an event catch-up instead of silent loss.
+    let live_stream = BroadcastStream::new(rx)
+        .take_while(|item| item.is_ok())
+        .filter_map(|item| match item {
+            Ok(msg) => Some(Ok::<Event, Infallible>(
+                Event::default().event(msg.event).data(msg.data.as_ref()),
+            )),
+            Err(_) => None,
+        });
 
+    let mut stop = state.runtime.shutdown.subscribe();
     let combined = PermitGuardedStream {
-        inner: Box::pin(initial_stream.chain(live_stream)),
+        inner: Box::pin(futures_util::StreamExt::take_until(
+            initial_stream.chain(live_stream),
+            async move {
+                let _ = stop.wait_for(|v| *v).await;
+            },
+        )),
         _permit: permit,
     };
 
@@ -360,7 +510,10 @@ async fn get_history(
     Query(q): Query<HistoryQuery>,
 ) -> impl IntoResponse {
     let now_ms = Utc::now().timestamp_millis();
-    match state.storage.query_history(&q.window, now_ms) {
+    match state
+        .read_db(move |db| db.query_history(&q.window, now_ms))
+        .await
+    {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -384,8 +537,12 @@ async fn get_events(
     State(state): State<Arc<AppState>>,
     Query(q): Query<EventsQuery>,
 ) -> impl IntoResponse {
-    match state.storage.query_events(q.limit) {
-        Ok(events) => (StatusCode::OK, Json(EventsResponse { events })).into_response(),
+    match state.read_db(move |db| db.query_events(q.limit)).await {
+        Ok(events) => Json(EventsResponse {
+            store_id: state.storage.event_store_id.clone(),
+            events,
+        })
+        .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
@@ -410,22 +567,28 @@ async fn put_alert_config(
         )
             .into_response();
     }
-    {
-        let mut engine = state.alert_engine.lock().await;
-        engine.update_config(new_cfg.clone());
-    }
-    {
-        let mut cfg = state.config.write().await;
+    // Serialize config changes and publish one only after its file was saved.
+    // Keep serving health and other reads during slow filesystem writes.
+    let result = tokio::task::spawn_blocking(move || {
+        let mut engine = state.alert_engine.blocking_lock();
+        let mut cfg = state.config.blocking_read().clone();
         cfg.alerts = new_cfg.clone();
-        if let Err(e) = cfg.save(&state.config_path) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response();
-        }
+        cfg.save(&state.config_path)?;
+        *state.config.blocking_write() = cfg;
+        engine.update_config(new_cfg.clone());
+        Ok::<_, String>(new_cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    match result {
+        Ok(cfg) => (StatusCode::OK, Json(cfg)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
     }
-    (StatusCode::OK, Json(new_cfg)).into_response()
 }
 
 #[cfg(test)]
@@ -466,6 +629,7 @@ mod tests {
             summary_tx: broadcast::Sender::new(8),
             sse_slots: AppState::new_sse_semaphore(),
             started_at: Instant::now(),
+            runtime: Default::default(),
             last_snapshot_req_ms: AtomicU64::new(0),
         })
     }
@@ -635,8 +799,11 @@ mod tests {
             process_pid: Some(42),
             value: Some(98.0),
         };
-        let encoded = BroadcastEvent::from_message(&StreamMessage::Event { data: ev })
-            .expect("should encode StreamMessage::Event");
+        let encoded = BroadcastEvent::from_message(&StreamMessage::Event {
+            store_id: "example".into(),
+            data: ev,
+        })
+        .expect("should encode StreamMessage::Event");
         assert_eq!(encoded.event, "event");
 
         let parsed: serde_json::Value =
@@ -698,6 +865,7 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
+            storage_degraded: false,
             processes_scanned: true,
         };
         let summary = BroadcastEvent::from_message(&StreamMessage::Summary {
@@ -720,5 +888,122 @@ mod tests {
                 .expect("encode owned snapshot");
         assert_eq!(from_ref.event, from_msg.event);
         assert_eq!(from_ref.data, from_msg.data);
+    }
+
+    #[tokio::test]
+    async fn event_pages_identify_the_store_even_before_the_first_event() {
+        let state = test_state("", true);
+        let response = get_events(State(state), Query(EventsQuery { limit: 80 }))
+            .await
+            .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["events"], serde_json::json!([]));
+        assert!(data["store_id"].as_str().is_some_and(|id| !id.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn health_reports_monotonic_age_and_distinguishes_storage_failures() {
+        let mut state = test_state("", true);
+        Arc::get_mut(&mut state).unwrap().started_at = Instant::now() - Duration::from_secs(30);
+        *state.latest_snapshot.write().await = Some(Arc::new(crate::tests::test_snapshot(1234)));
+        state.runtime.sampler_errors.store(2, Ordering::Relaxed);
+        let health = || async {
+            let response = get_health(State(state.clone())).await.into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice::<HealthResponse>(&bytes).unwrap()
+        };
+        let stale = health().await;
+        assert_eq!(stale.status, "stale");
+        assert!(stale.sample_age_ms >= 30_000);
+        assert_eq!(stale.sampler_errors, 2);
+        state
+            .runtime
+            .sampled_at
+            .store(state.monotonic_ms(), Ordering::Release);
+        assert_eq!(health().await.status, "ok");
+        state.storage.note_drop();
+        let degraded = health().await;
+        assert_eq!(degraded.status, "degraded");
+        assert_eq!(degraded.dropped_records, 1);
+    }
+
+    #[tokio::test]
+    async fn renewing_and_closing_a_viewer_never_extend_legacy_demand() {
+        use crate::collector::ProcessScan;
+        let state = test_state("", true);
+        let head = |uri| {
+            let req = req_from(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                HttpRequest::builder()
+                    .method("HEAD")
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:9470")
+                    .header("x-fleetstats", "1"),
+            );
+            router(state.clone()).oneshot(req)
+        };
+        for (detail, seq, scan) in [
+            ("network", 1, ProcessScan::UsageAndTraffic),
+            ("usage", 2, ProcessScan::Usage),
+            ("closed", 3, ProcessScan::Skip),
+        ] {
+            let uri = format!("/v1/snapshot?detail={detail}&viewer=test&seq={seq}");
+            assert_eq!(head(uri).await.unwrap().status(), StatusCode::NO_CONTENT);
+            assert_eq!(state.demand(), scan);
+            assert_eq!(state.last_snapshot_req_ms.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lagging_stream_ends_so_the_client_can_catch_up() {
+        let state = test_state("", true);
+        let response = get_stream(
+            State(state.clone()),
+            Query(StreamQuery {
+                detail: Some("summary".into()),
+            }),
+        )
+        .await;
+        for _ in 0..16 {
+            state
+                .summary_tx
+                .send(BroadcastEvent {
+                    event: "event",
+                    data: "{}".into(),
+                })
+                .unwrap();
+        }
+        let body = tokio::time::timeout(
+            Duration::from_secs(1),
+            axum::body::to_bytes(response.into_body(), 4096),
+        )
+        .await
+        .expect("lag should close the stream")
+        .unwrap();
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn individual_viewers_renew_expire_and_close_independently() {
+        use crate::collector::ProcessScan::*;
+        let mut viewers = Viewers::default();
+        let request = |name: &str, detail: &str, seq| DetailQuery {
+            viewer: Some(name.into()),
+            detail: Some(detail.into()),
+            seq: Some(seq),
+        };
+        assert!(viewers.update(request("a", "network", 1), 0, 6000));
+        assert!(viewers.update(request("b", "network", 1), 1, 6000));
+        viewers.update(request("a", "closed", 3), 2, 6000);
+        viewers.update(request("a", "network", 2), 3, 6000);
+        assert_eq!(viewers.demand(4), UsageAndTraffic);
+        viewers.update(request("b", "usage", 2), 5, 6000);
+        assert_eq!(viewers.demand(6), Usage);
+        assert_eq!(viewers.demand(6005), Skip);
     }
 }
