@@ -159,24 +159,50 @@ if [ "$OS" = "linux" ]; then
   restore_agent() {
     result=$?
     trap - EXIT
+    # Do not let a failed service command abort the rest of rollback.
+    set +e
+    restored=1
     if [ "$replacing" = 1 ]; then
       echo "Restoring the previous installation from $stage" >&2
-      # Stop even an activating unit so Restart=always cannot race recovery.
       if [ "$attempted_start" = 1 ]; then
         systemctl stop fleetd.service
+        # A failed stop may still leave a stopped unit. Never overwrite
+        # a running service or discard the backup if its state is unknown.
+        case "$(systemctl show -p ActiveState --value fleetd.service)" in
+          inactive|failed) ;;
+          *)
+            echo "Cannot confirm fleetd stopped. Backups retained in $stage" >&2
+            rm -rf "$TMP_DIR"
+            exit "$result" ;;
+        esac
       fi
-      if [ -f "$stage/previous" ]; then mv -f "$stage/previous" "$fleetd"; else rm -f "$fleetd"; fi
-      if [ -f "$stage/config" ]; then cp -p "$stage/config" "$config"; else rm -f "$config"; fi
+      if [ -f "$stage/previous" ]; then
+        mv -f "$stage/previous" "$fleetd" || restored=0
+      else
+        rm -f "$fleetd" || restored=0
+      fi
+      if [ -f "$stage/config" ]; then
+        cp -p "$stage/config" "$config" || restored=0
+      else
+        rm -f "$config" || restored=0
+      fi
       if [ -f "$stage/unit" ]; then
-        cp -p "$stage/unit" "$unit"
+        cp -p "$stage/unit" "$unit" || restored=0
       elif [ -f "$unit" ]; then
         systemctl disable fleetd.service
-        rm -f "$unit"
+        rm -f "$unit" || restored=0
       fi
       systemctl daemon-reload
-      if [ "$was_active" = 1 ]; then systemctl start fleetd.service; fi
     fi
-    rm -rf "$stage" "$TMP_DIR"
+    if [ "$restored" = 1 ]; then
+      if [ "$was_active" = 1 ] && ! systemctl is-active --quiet fleetd.service; then
+        systemctl start fleetd.service || echo "Could not restart the previous fleetd" >&2
+      fi
+      rm -rf "$stage"
+    else
+      echo "Rollback incomplete. Backups retained in $stage" >&2
+    fi
+    rm -rf "$TMP_DIR"
     exit "$result"
   }
   trap restore_agent EXIT
@@ -188,11 +214,11 @@ if [ "$OS" = "linux" ]; then
   case "$service_state" in
     inactive|failed) ;;
     active|activating|reloading|deactivating)
+      was_active=1
       echo "==> Waiting for fleetd to save its history..."
       systemctl stop fleetd.service
       [ "$(systemctl show -p ActiveState --value fleetd.service)" = inactive ] ||
-        { echo "Service did not stop" >&2; exit 1; }
-      was_active=1
+        { echo "Service did not stop cleanly" >&2; exit 1; }
       ;;
     *) echo "Unknown fleetd service state" >&2; exit 1 ;;
   esac
@@ -295,6 +321,7 @@ EOF
     exit 1
   fi
   replacing=0
+  was_active=0
   TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || hostname -f 2>/dev/null || hostname)"
 
   echo ""

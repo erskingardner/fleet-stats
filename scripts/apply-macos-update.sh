@@ -64,7 +64,8 @@ if /usr/bin/open -n "$target" --args --fleetstats-update-id "$id"; then
   while [ "$remaining" -gt 0 ]; do
     if [ -f "$marker" ]; then
       /bin/rm -f "$marker"
-      run_swap '/bin/rm -rf "$3"'
+      # Cancelling elevated backup cleanup cannot undo a healthy launch.
+      run_swap '/bin/rm -rf "$3"' || echo "Previous app retained at $backup" >&2
       case "$work" in */fleetstats-update-*) /bin/rm -rf "$work" ;; esac
       exit 0
     fi

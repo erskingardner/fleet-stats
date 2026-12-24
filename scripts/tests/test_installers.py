@@ -45,6 +45,14 @@ class InstallTests(unittest.TestCase):
                 case "$1:$FAIL" in *.incoming-*:move) exit 1 ;; esac
                 exec /bin/mv "$@"''',
             "/usr/bin/pkill": "exit 0",
+            "/usr/bin/osascript": """
+                # The password dialog for deleting the backup was cancelled.
+                case "$2" in '/bin/rm -rf '*) exit 1 ;; esac
+                shift
+                command=$1
+                shift
+                exec /bin/sh -ec "$command" swap "$@"
+            """,
             "/usr/bin/open": '''
                 if [ "$1" = -n ]; then
                     test -f "$2.previous-$5/old"
@@ -76,6 +84,16 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(reopened.exists(), bool(failure))
                 self.assertFalse(list(self.root.glob("*.app.*-TEST-ID")))
 
+        target = self.root / "Admin Apps.app"
+        target.mkdir()
+        (target / "old").touch()
+        work = self.root / "fleetstats-update-test"
+        staged.parent.rename(work)
+        self.invoke("apply.sh", "0", work / staged.name, target, "admin", failure="")
+        self.assertTrue((target / "new").exists())
+        self.assertTrue((self.root / "Admin Apps.app.previous-TEST-ID/old").exists())
+        self.assertFalse(work.exists())
+
     def test_service_replacement(self):
         # Redirect all installation paths, including the unit and configuration.
         script = (SCRIPTS / "install.sh").read_text()
@@ -94,17 +112,25 @@ class InstallTests(unittest.TestCase):
                 show) cat state ;;
                 is-active) grep -q '^active$' state ;;
                 stop)
+                    if [ "$FAIL" = shutdown-error ]; then echo failed > state; exit 0; fi
                     [ "$FAIL" != stop ] || exit 1
+                    if [ "$FAIL" = still-running ] && [ -f attempted ]; then exit 1; fi
+                    if [ "$FAIL" = rollback-stop ] && [ -f attempted ]; then
+                        echo inactive > state
+                        exit 1
+                    fi
                     [ "$FAIL" = busy ] || echo inactive > state ;;
                 enable)
+                    touch attempted
                     if [ "$FAIL" = activating ]; then echo activating > state; exit 1; fi
                     echo active > state ;;
                 start) echo active > state ;;
-                daemon-reload|disable) ;;
+                daemon-reload) [ "$FAIL" != reload ] || exit 1 ;;
+                disable) ;;
                 *) exit 2 ;;
             esac''')
         self.mock("curl", '''
-            [ "$FAIL" != readiness ] || exit 1
+            case "$FAIL" in readiness|rollback-stop|still-running) exit 1 ;; esac
             grep -q 'Authorization: Bearer test-token' || exit 2
             echo '{"status":"ok"}' ''')
         binary = self.root / "usr/local/bin/fleetd"
@@ -115,19 +141,31 @@ class InstallTests(unittest.TestCase):
         new = self.root / "new"
         new.write_text('#!/bin/sh\necho test-token\n')
         calls = self.root / "calls"
-        for failure in ("stop", "busy", "activating", "readiness", ""):
+        for failure in ("stop", "busy", "shutdown-error", "activating", "readiness",
+                        "rollback-stop", "reload", "", "still-running"):
             with self.subTest(failure=failure):
+                (self.root / "attempted").unlink(missing_ok=True)
                 calls.write_text("")
                 (self.root / "state").write_text("active\n")
                 binary.write_text("previous")
                 config.write_text('bind = "tailscale:9470"\n')
                 unit.write_text("previous unit")
-                self.invoke("install-linux.sh", new, failure=failure)
+                result = self.invoke("install-linux.sh", new, failure=failure)
+                stages = list(binary.parent.glob(".fleetd.*"))
+                if failure == "still-running":
+                    self.assertIn("Cannot confirm fleetd stopped", result.stderr)
+                    self.assertEqual(binary.read_text(), new.read_text())
+                    self.assertEqual(len(stages), 1)
+                    self.assertEqual((stages[0] / "previous").read_text(), "previous")
+                    self.assertEqual((stages[0] / "unit").read_text(), "previous unit")
+                    continue
+                self.assertFalse(stages)
                 self.assertEqual(binary.read_text(), "previous" if failure else new.read_text())
                 self.assertEqual((self.root / "state").read_text(), "active\n")
                 if failure:
                     self.assertEqual(unit.read_text(), "previous unit")
-                    if failure in ("activating", "readiness"):
+                    self.assertEqual(config.read_text(), 'bind = "tailscale:9470"\n')
+                    if failure in ("activating", "readiness", "rollback-stop"):
                         self.assertEqual(calls.read_text().splitlines().count("stop fleetd.service"), 2)
                 else:
                     actions = calls.read_text().splitlines()
