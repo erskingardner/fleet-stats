@@ -284,8 +284,7 @@ private struct PopoverContentBody: View {
                         alertBanner(severity: .warning, title: "History may be incomplete",
                                     detail: "The agent reported a storage failure or dropped records.")
                     }
-                    if state.status.isOnline, let point = state.summary?.point,
-                       point.timestamp > snap.timestamp || snap.processesScanned == false {
+                    if state.detailsAreStale {
                         Text(snap.processesScanned == false
                              ? "Process lists are from the previous scan."
                              : "Details updated \(Date(timeIntervalSince1970: Double(snap.timestamp) / 1000), style: .relative) ago")

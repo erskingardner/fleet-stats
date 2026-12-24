@@ -672,6 +672,29 @@ private final class LoopbackServer: @unchecked Sendable {
     return (store, host, state)
 }
 
+@Test @MainActor func staleDetailCaptionWaitsForMissedReplies() throws {
+    let (store, host, state) = testStore(port: 9470)
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
+    func summary(_ time: Int64) throws {
+        let data = Data(summaryMessage(timestamp: time).utf8)
+        store.handleStreamMessage(try FleetJSON.makeDecoder().decode(StreamMessage.self, from: data), for: host)
+    }
+
+    try summary(3_000)
+    #expect(!state.detailsAreStale)
+    try summary(13_000)
+    #expect(state.detailsAreStale)
+    state.snapshot = try makeSampleSnapshot(timestamp: 13_000)
+    #expect(!state.detailsAreStale)
+    state.sampleInterval = 30
+    try summary(43_000)
+    #expect(!state.detailsAreStale)
+    try summary(133_000)
+    #expect(state.detailsAreStale)
+    state.status = .offline("No connection")
+    #expect(!state.detailsAreStale)
+}
+
 @Test @MainActor func slowDetailsAdvanceWithoutRegressingSummaryOrAlerts() async throws {
     let gate = DispatchSemaphore(value: 0)
     let server = try LoopbackServer { _ in
@@ -735,6 +758,7 @@ private final class LoopbackServer: @unchecked Sendable {
     let (store, host, state) = testStore(port: server.port)
     let snapshot = try FleetJSON.makeDecoder().decode(HostSnapshot.self, from: Data(json.utf8))
     store.handleStreamMessage(.snapshot(snapshot), for: host)
+    #expect(state.detailsAreStale)
     #expect(state.livePoints.first?.topCpuProc == nil)
     #expect(state.livePoints.first?.topMemProc == nil)
     store.isShowingDetails = true

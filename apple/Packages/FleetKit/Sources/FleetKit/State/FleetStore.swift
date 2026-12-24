@@ -84,14 +84,26 @@ public final class HostRuntimeState {
         historyRequests.removeAll()
     }
 
+    private var sampleTimeout: Duration? {
+        (sampleInterval ?? observedInterval).map { .seconds(max(10, $0 * 3)) }
+    }
+
+    /// The summary normally arrives one HTTP round trip before the details.
+    public var detailsAreStale: Bool {
+        guard status.isOnline, let point = summary?.point, let snapshot else { return false }
+        if snapshot.processesScanned == false { return true }
+        guard let sampleTimeout else { return false }
+        return Duration.milliseconds(point.timestamp) - .milliseconds(snapshot.timestamp) > sampleTimeout
+    }
+
     func sampleDeadline(since connectionStart: ContinuousClock.Instant) -> ContinuousClock.Instant? {
         // Old agents do not advertise cadence. Wait for a measured interval
         // before treating silence between samples as a failed sampler.
-        guard let interval = sampleInterval ?? observedInterval else {
+        guard let sampleTimeout else {
             // Still bound the wait for the first frame on a new connection.
             return previousFrameTimestamp == nil ? connectionStart + .seconds(10) : nil
         }
-        return max(connectionStart, lastSample ?? connectionStart) + .seconds(max(10, interval * 3))
+        return max(connectionStart, lastSample ?? connectionStart) + sampleTimeout
     }
 
     func resetSampleTimeline() {
