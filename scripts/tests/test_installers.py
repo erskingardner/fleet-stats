@@ -39,7 +39,7 @@ class InstallTests(unittest.TestCase):
         script = (SCRIPTS / "apply-macos-update.sh").read_text()
         replacements = {
             "/usr/bin/uuidgen": "echo TEST-ID",
-            "/usr/bin/codesign": '[ -d "$4" ]',
+            "/usr/bin/codesign": '[ -d "$4" ] && [ ! -f "$4/damaged" ]',
             "/usr/bin/ditto": '[ "$FAIL" != copy ] && cp -R "$1" "$2"',
             "/bin/mv": '''
                 case "$1:$FAIL" in *.incoming-*:move) exit 1 ;; esac
@@ -68,11 +68,15 @@ class InstallTests(unittest.TestCase):
             self.assertIn(command, script)
             script = script.replace(command, self.mock(Path(command).name, body))
         (self.root / "apply.sh").write_text(script)
-        staged = self.root / "staging" / "FleetStats.app"
-        staged.mkdir(parents=True)
-        (staged / "new").touch()
-        for failure in ("copy", "move", "launch", "timeout", ""):
+        for failure in ("copy", "move", "signature", "launch", "timeout", ""):
             with self.subTest(failure=failure):
+                work = self.root / f"fleetstats-update-{failure or 'ok'}"
+                staged = work / "FleetStats.app"
+                staged.mkdir(parents=True)
+                (staged / "new").touch()
+                (work / "FleetStats.dmg").touch()
+                if failure == "signature":
+                    (staged / "damaged").touch()
                 target = self.root / f"User's Apps {failure}.app"
                 target.mkdir()
                 (target / "old").touch()
@@ -83,16 +87,34 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue((target / ("old" if failure else "new")).is_file())
                 self.assertEqual(reopened.exists(), bool(failure))
                 self.assertFalse(list(self.root.glob("*.app.*-TEST-ID")))
+                self.assertFalse(work.exists())
 
         target = self.root / "Admin Apps.app"
         target.mkdir()
         (target / "old").touch()
         work = self.root / "fleetstats-update-test"
-        staged.parent.rename(work)
-        self.invoke("apply.sh", "0", work / staged.name, target, "admin", failure="")
+        staged = work / "FleetStats.app"
+        staged.mkdir(parents=True)
+        (staged / "new").touch()
+        self.invoke("apply.sh", "0", staged, target, "admin", failure="")
         self.assertTrue((target / "new").exists())
         self.assertTrue((self.root / "Admin Apps.app.previous-TEST-ID/old").exists())
         self.assertFalse(work.exists())
+
+        # A broken installation can be repaired, but never relaunched on rollback.
+        for failure in ("launch", ""):
+            with self.subTest(repair=failure):
+                target = self.root / f"Damaged {failure}.app"
+                target.mkdir()
+                (target / "old").touch()
+                (target / "damaged").touch()
+                staged = self.root / "cli" / "FleetStats.app"
+                staged.mkdir(parents=True, exist_ok=True)
+                (staged / "new").touch()
+                self.invoke("apply.sh", "0", staged, target, "user", failure=failure)
+                self.assertTrue((target / ("old" if failure else "new")).exists())
+                self.assertFalse((self.root / "reopened").exists())
+                self.assertTrue(staged.exists())
 
     def test_service_replacement(self):
         # Redirect all installation paths, including the unit and configuration.

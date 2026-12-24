@@ -16,6 +16,19 @@ next="$target.incoming-$id"
 case "$target" in /*.app) ;; *) exit 2 ;; esac
 [ -d "$target" ] && [ -d "$staged" ] || exit 1
 
+# Only the in-app updater owns a fleetstats-update-* staging directory.
+# The command-line installer manages its own temporary directory.
+case "${work##*/}" in
+  fleetstats-update-?*) trap '/bin/rm -rf "$work"' EXIT ;;
+esac
+
+# A damaged installation can be replaced, but should not be relaunched.
+reopen_previous() {
+  if [ -d "$target" ] && /usr/bin/codesign --verify --deep --strict "$target"; then
+    /usr/bin/open "$target"
+  fi
+}
+
 # Pass paths as arguments through both shells, including installations with
 # spaces or apostrophes. Never run a user-editable script file as root.
 run_swap() {
@@ -43,7 +56,6 @@ fi
 # Copy to the destination filesystem first. Both renames are local, and an
 # interrupted copy leaves the existing installation in place.
 if ! run_swap '
-  /usr/bin/codesign --verify --deep --strict "$1"
   if ! /usr/bin/ditto "$2" "$4" || ! /usr/bin/codesign --verify --deep --strict "$4"; then
     /bin/rm -rf "$4"
     exit 1
@@ -55,7 +67,7 @@ if ! run_swap '
     exit 1
   fi
 '; then
-  [ ! -d "$target" ] || /usr/bin/open "$target"
+  reopen_previous
   exit 1
 fi
 
@@ -66,7 +78,6 @@ if /usr/bin/open -n "$target" --args --fleetstats-update-id "$id"; then
       /bin/rm -f "$marker"
       # Cancelling elevated backup cleanup cannot undo a healthy launch.
       run_swap '/bin/rm -rf "$3"' || echo "Previous app retained at $backup" >&2
-      case "$work" in */fleetstats-update-*) /bin/rm -rf "$work" ;; esac
       exit 0
     fi
     sleep 0.2
@@ -85,5 +96,5 @@ run_swap '
   fi
   /bin/rm -rf "$4"
 '
-/usr/bin/open "$target"
+reopen_previous
 exit 1
