@@ -966,7 +966,11 @@ mod tests {
             assert_eq!(count(), 0);
         };
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        assert!(st.save_samples().unwrap_err().contains("failed starting snapshot tx"));
+        assert!(
+            st.save_samples()
+                .unwrap_err()
+                .contains("failed starting snapshot tx")
+        );
         verify();
         other
             .execute_batch(
@@ -1052,7 +1056,11 @@ mod tests {
             BEGIN SELECT RAISE(ABORT,'no space'); END;",
             )
             .unwrap();
-        assert!(st.mark_clean_shutdown(true).unwrap_err().contains("no space"));
+        assert!(
+            st.mark_clean_shutdown(true)
+                .unwrap_err()
+                .contains("no space")
+        );
         drop(st);
         let next = Storage::open(&path, 2, 7).unwrap();
         assert!(next.degraded());
