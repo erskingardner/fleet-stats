@@ -21,6 +21,8 @@ targets:
           - Resources/Helpers/**
           - Info.plist
           - FleetStats.entitlements
+      - path: ../scripts/apply-macos-update.sh
+        buildPhase: resources
       - path: FleetStats.icon
         type: file
         buildPhase: resources
@@ -38,6 +40,7 @@ targets:
       path: Apps/FleetStatsMac/FleetStats.entitlements
     settings:
       base:
+        ALWAYS_SEARCH_USER_PATHS: NO
         PRODUCT_NAME: FleetStats
         PRODUCT_BUNDLE_IDENTIFIER: com.paper-robin.fleetstats
         DEVELOPMENT_TEAM: 8Z6Q2LZ77W

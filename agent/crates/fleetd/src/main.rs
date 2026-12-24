@@ -116,7 +116,10 @@ async fn main() {
             require_token,
             no_token,
         } => {
-            let mut cfg = AgentConfig::load_or_create(&cfg_path).unwrap_or_default();
+            let mut cfg = AgentConfig::load_or_create(&cfg_path).unwrap_or_else(|e| {
+                error!(error = %e, "refusing to overwrite an unreadable configuration");
+                std::process::exit(1);
+            });
             cfg.bind = bind;
             cfg.tailscale_only = true;
             if no_token {
@@ -220,7 +223,7 @@ async fn run_server(
     let mut platform_collector = collector::create_collector();
     let boot_id = platform_collector.boot_id();
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if let Ok(Some(reboot_ev)) = storage.check_boot_and_record_startup(&boot_id, now_ms) {
+    if let Some(reboot_ev) = storage.check_boot_and_record_startup(&boot_id, now_ms)? {
         warn!(detail = %reboot_ev.detail, "detected unexpected reboot since last run");
     }
 
@@ -250,29 +253,46 @@ async fn run_server(
         summary_tx: broadcast::Sender::new(64),
         sse_slots: AppState::new_sse_semaphore(),
         started_at: Instant::now(),
+        runtime: Default::default(),
         last_snapshot_req_ms: AtomicU64::new(0),
     });
 
     // Background telemetry sampler loop
     let sampler_state = state.clone();
-    tokio::spawn(async move {
+    let mut stop = state.runtime.shutdown.subscribe();
+    let sampler = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let collector = Arc::new(std::sync::Mutex::new(platform_collector));
 
         // Tick 0 was the priming sample above.
         for tick in 1..=u64::MAX {
-            ticker.tick().await;
-            let collect_net_procs = should_collect_net_procs(
-                sampler_state.tx.receiver_count() > 0,
-                sampler_state.last_snapshot_req_ms.load(Ordering::Relaxed),
-                sampler_state.monotonic_ms(),
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = ticker.tick() => {}
+            }
+            let demand = sampler_state.demand();
+            let collect_net_procs = demand == ProcessScan::UsageAndTraffic
+                || should_collect_net_procs(
+                    sampler_state.tx.receiver_count() > 0,
+                    sampler_state.last_snapshot_req_ms.load(Ordering::Relaxed),
+                    sampler_state.monotonic_ms(),
+                    interval_secs,
+                );
+            let instant_cpu_alert = sampler_state
+                .alert_engine
+                .lock()
+                .await
+                .config()
+                .cpu_duration_secs
+                == 0;
+            let scan = process_scan_for_tick(
+                tick,
                 interval_secs,
+                collect_net_procs,
+                instant_cpu_alert || demand == ProcessScan::Usage,
             );
-            let instant_cpu_alert =
-                sampler_state.alert_engine.lock().await.config().cpu_duration_secs == 0;
-            let scan =
-                process_scan_for_tick(tick, interval_secs, collect_net_procs, instant_cpu_alert);
 
             let state = sampler_state.clone();
             let col_clone = collector.clone();
@@ -282,13 +302,21 @@ async fn run_server(
             })
             .await;
 
-            let Ok((snapshot, new_events)) = result else {
-                continue;
+            let (snapshot, new_events) = match result {
+                Ok(pair) => pair,
+                Err(e) => {
+                    sampler_state
+                        .runtime
+                        .sampler_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    error!(error = %e, "telemetry sample failed");
+                    continue;
+                }
             };
             publish_snapshot(&sampler_state, Arc::new(snapshot), new_events).await;
         }
     });
-    tokio::spawn(save_history_every(HISTORY_SAVE_PERIOD, storage.clone()));
+    let saver = tokio::spawn(save_history_every(HISTORY_SAVE_PERIOD, state.clone()));
 
     let mut listeners = ListenerManager::new(state.clone(), tailscale_only, auth_mode);
     listeners.reconcile(&initial_addrs).await;
@@ -319,29 +347,59 @@ async fn run_server(
         shutdown_signal(parent_pid).await;
     }
 
-    shut_down(listeners, &storage).await;
+    state.runtime.shutdown.send_replace(true);
+    saver.abort();
+    // Do not race a final sample that is already running on a blocking worker.
+    sampler.await.map_err(|e| e.to_string())?;
+    shut_down(listeners, &storage).await?;
     info!("fleetd shut down cleanly");
     Ok(())
 }
 
-/// Has its own timer, because the next sample can be late or never come.
-async fn save_history_every(period: Duration, storage: Arc<Storage>) {
+fn save_quiet_history(state: &AppState) -> Result<(), String> {
+    // The sampler holds the same guard while queuing a sample and its transitions.
+    // The timer must never separate them or clear a failed incident's health flag.
+    let engine = state.alert_engine.blocking_lock();
+    if engine.pending_count() == 0 {
+        state.storage.save_samples()?;
+    }
+    Ok(())
+}
+
+/// The next sample can be late or never come, so use an independent timer.
+async fn save_history_every(period: Duration, state: Arc<AppState>) {
     let mut ticker = tokio::time::interval(period);
     loop {
         ticker.tick().await;
-        let storage = storage.clone();
-        let saved = tokio::task::spawn_blocking(move || storage.save_samples()).await;
+        let state = state.clone();
+        let saved = tokio::task::spawn_blocking(move || save_quiet_history(&state)).await;
         if let Ok(Err(e)) = saved {
             warn!(error = %e, "failed saving history samples");
         }
     }
 }
 
-/// Saves before it closes the listeners. Open streams delay that by 300 ms, but the app kills the agent
-/// 250 ms after asking it to stop.
-async fn shut_down(listeners: ListenerManager, storage: &Storage) {
-    storage.mark_clean_shutdown();
+async fn shut_down(listeners: ListenerManager, storage: &Arc<Storage>) -> Result<(), String> {
+    let state = listeners.state.clone();
+    state.runtime.shutdown.send_replace(true);
+    let database = storage.clone();
+    let flush = tokio::task::spawn_blocking(move || {
+        let latest = state.latest_snapshot.blocking_read().clone();
+        let host = latest
+            .as_ref()
+            .map_or("localhost", |s| s.host.hostname.as_str());
+        let mut engine = state.alert_engine.blocking_lock();
+        // One bounded retry covers transient failures at the shutdown boundary.
+        for _ in 0..2 {
+            match engine.flush_events(&database, host) {
+                Ok(_) => break,
+                Err(e) => warn!(error = %e, "retrying final telemetry flush"),
+            }
+        }
+        database.mark_clean_shutdown(engine.pending_count() == 0)
+    });
     listeners.shutdown_all().await;
+    flush.await.map_err(|e| e.to_string())?
 }
 
 async fn run_reconcile_loop<F, S>(
@@ -400,9 +458,10 @@ impl ListenerManager {
     }
 
     fn has_bound_tailscale_ip(&self) -> bool {
-        self.active
-            .keys()
-            .any(|addr| addr.parse::<SocketAddr>().is_ok_and(|sa| is_tailscale_ip(sa.ip())))
+        self.active.keys().any(|addr| {
+            addr.parse::<SocketAddr>()
+                .is_ok_and(|sa| is_tailscale_ip(sa.ip()))
+        })
     }
 
     async fn reconcile(&mut self, desired: &[String]) {
@@ -412,7 +471,9 @@ impl ListenerManager {
         let to_remove: Vec<String> = self
             .active
             .iter()
-            .filter(|(addr, entry)| !desired_set.contains(addr.as_str()) || entry.handle.is_finished())
+            .filter(|(addr, entry)| {
+                !desired_set.contains(addr.as_str()) || entry.handle.is_finished()
+            })
             .map(|(addr, _)| addr.clone())
             .collect();
 
@@ -462,8 +523,13 @@ impl ListenerManager {
                         .await
                         .map_err(|e| format!("server error: {e}"))
                     });
-                    self.active
-                        .insert(addr.clone(), ActiveListener { shutdown_tx, handle });
+                    self.active.insert(
+                        addr.clone(),
+                        ActiveListener {
+                            shutdown_tx,
+                            handle,
+                        },
+                    );
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -583,7 +649,10 @@ fn take_sample(
     collector: &mut dyn PlatformCollector,
     scan: ProcessScan,
 ) -> (model::HostSnapshot, Vec<model::FleetEvent>) {
-    let CollectionResult { mut snapshot, oom_events } = collector.collect(scan);
+    let CollectionResult {
+        mut snapshot,
+        oom_events,
+    } = collector.collect(scan);
     let mut engine = state.alert_engine.blocking_lock();
     let high = engine.exceeds_cpu_or_memory_threshold(&snapshot);
     if scan == ProcessScan::Skip && high {
@@ -591,14 +660,26 @@ fn take_sample(
             collector.top_processes_now();
         snapshot.processes_scanned = true;
     }
-    let (active_alerts, new_events) = engine.evaluate(&snapshot, &oom_events, &state.storage);
-    drop(engine);
-    snapshot.active_alerts = active_alerts;
-    // While something is wrong, any sample can be the last one before a crash.
-    let save_now = high || !snapshot.active_alerts.is_empty();
-    if let Err(e) = state.storage.record_snapshot(&snapshot, save_now) {
-        warn!(error = %e, "failed persisting telemetry snapshot");
-    }
+    snapshot.active_alerts = engine.evaluate(&snapshot, &oom_events, &state.storage);
+    let urgent = high
+        || !snapshot.active_alerts.is_empty()
+        || !oom_events.is_empty()
+        || engine.pending_count() != 0;
+    let result = state
+        .storage
+        .record_snapshot(&snapshot, false)
+        .and_then(|_| {
+            if urgent {
+                engine.flush_events(&state.storage, &snapshot.host.hostname)
+            } else {
+                Ok(Vec::new())
+            }
+        });
+    let new_events = result.unwrap_or_else(|e| {
+        warn!(error = %e, "telemetry transaction failed, retaining pending data");
+        Vec::new()
+    });
+    snapshot.storage_degraded = state.storage.degraded();
     (snapshot, new_events)
 }
 
@@ -609,6 +690,10 @@ async fn publish_snapshot(
     snapshot: Arc<model::HostSnapshot>,
     new_events: Vec<model::FleetEvent>,
 ) {
+    state
+        .runtime
+        .sampled_at
+        .store(state.monotonic_ms(), Ordering::Release);
     let previous = state
         .latest_snapshot
         .write()
@@ -675,12 +760,13 @@ mod tests {
             summary_tx: broadcast::Sender::new(8),
             sse_slots: AppState::new_sse_semaphore(),
             started_at: Instant::now(),
+            runtime: Default::default(),
             last_snapshot_req_ms: AtomicU64::new(0),
         };
         (Arc::new(state), dir)
     }
 
-    fn test_snapshot(timestamp: i64) -> model::HostSnapshot {
+    pub(crate) fn test_snapshot(timestamp: i64) -> model::HostSnapshot {
         model::HostSnapshot {
             timestamp,
             host: model::HostInfo {
@@ -733,6 +819,7 @@ mod tests {
                 top_processes: vec![],
             },
             active_alerts: vec![],
+            storage_degraded: false,
             processes_scanned: true,
         }
     }
@@ -806,7 +893,10 @@ mod tests {
             let mut snapshot = self.0.clone();
             (snapshot.cpu.top_processes, snapshot.memory.top_processes, _) = Self::top_process("old");
             snapshot.processes_scanned = scan != ProcessScan::Skip;
-            CollectionResult { snapshot, oom_events: vec![] }
+            CollectionResult {
+                snapshot,
+                oom_events: vec![],
+            }
         }
 
         fn top_processes_now(&mut self) -> TopProcesses {
@@ -891,7 +981,7 @@ mod tests {
     async fn waiting_samples_are_saved_even_if_no_other_follows() {
         let (state, dir) = test_state();
         let now = 1_700_000_000_000;
-        let saver = tokio::spawn(save_history_every(Duration::from_millis(5), state.storage.clone()));
+        let saver = tokio::spawn(save_history_every(Duration::from_millis(5), state.clone()));
 
         // Only sees what a crash would leave behind.
         let disk = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
@@ -930,14 +1020,32 @@ mod tests {
         stream.read_exact(&mut status).await.unwrap();
         assert_eq!(&status, b"HTTP/1.1 200 OK");
 
-        let killed_after = Duration::from_millis(250);
-        let _ = tokio::time::timeout(killed_after, shut_down(listeners, &state.storage)).await;
+        // Keep the lock until the first flush actually encounters contention.
+        // Releasing on a timer could pass without ever exercising the retry.
+        let writer = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = async {
+            while !state.storage.degraded() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            writer.execute_batch("ROLLBACK").unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (saved, ()) = tokio::join!(shut_down(listeners, &state.storage), release);
+            saved.unwrap();
+        })
+        .await
+        .expect("shutdown exceeded supervisor budget");
+        assert!(!state.storage.degraded());
 
         let next_start = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
         let saved = || next_start.query_history("15m", now).unwrap().points.len();
         assert_eq!(saved(), 1);
-        // The sampler goes on until the kill.
-        state.storage.record_snapshot(&test_snapshot(now + 2_000), false).unwrap();
+        // Even a stray write after stop must bypass buffering.
+        state
+            .storage
+            .record_snapshot(&test_snapshot(now + 2_000), false)
+            .unwrap();
         assert_eq!(saved(), 2);
         let reboot = next_start.check_boot_and_record_startup("boot-2", now + 60_000).unwrap();
         assert!(reboot.is_none(), "a normal reboot is not unexpected");
@@ -1018,21 +1126,24 @@ mod tests {
         }
 
         // Alerts reach both kinds of client.
-        let event = state
-            .storage
-            .insert_event(
-                minute,
-                model::EventKind::AlertTriggered,
-                model::AlertSeverity::Critical,
-                Some("memory"),
-                "High Memory Pressure",
-                "96%",
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        publish_snapshot(&state, Arc::new(test_snapshot(minute + 66_000)), vec![event]).await;
+        let event = model::FleetEvent {
+            id: 1,
+            timestamp: minute,
+            kind: model::EventKind::AlertTriggered,
+            severity: model::AlertSeverity::Critical,
+            metric: Some("memory".into()),
+            title: "High Memory Pressure".into(),
+            detail: "96%".into(),
+            process_name: None,
+            process_pid: None,
+            value: None,
+        };
+        publish_snapshot(
+            &state,
+            Arc::new(test_snapshot(minute + 66_000)),
+            vec![event],
+        )
+        .await;
         assert_eq!(background.try_recv().unwrap().event, "summary");
         assert_eq!(background.try_recv().unwrap().event, "event");
         assert_eq!(watching.try_recv().unwrap().event, "snapshot");
@@ -1134,5 +1245,129 @@ mod tests {
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_require_consecutive_breaches_and_cooldown_does_not_hide_escalation() {
+        let (state, dir) = test_state();
+        let mut engine = AlertEngine::new(AlertConfig {
+            cpu_duration_secs: 2,
+            ..Default::default()
+        });
+        let mut tick = |t, value| {
+            let mut s = test_snapshot(t);
+            s.cpu.total_pct = value;
+            let active = engine.evaluate(&s, &[], &state.storage);
+            let events = engine.flush_events(&state.storage, "box").unwrap();
+            (engine.is_cpu_or_memory_high(), active.len(), events.len())
+        };
+        assert_eq!(tick(0, 91.), (true, 0, 0));
+        assert_eq!(tick(2000, 89.), (false, 0, 0));
+        assert_eq!(tick(4000, 91.), (true, 0, 0));
+        assert_eq!(tick(6000, 91.), (true, 1, 1));
+        assert_eq!(tick(8000, 89.), (true, 1, 0));
+        assert_eq!(tick(10000, 20.), (false, 0, 1));
+        tick(12000, 91.);
+        assert_eq!(tick(14000, 91.), (true, 1, 0));
+        assert_eq!(tick(16000, 98.), (true, 1, 1));
+        assert_eq!(tick(18000, 20.), (false, 0, 1));
+        tick(20000, 91.);
+        assert_eq!(tick(22000, 91.), (true, 1, 0));
+        assert_eq!(tick(316000, 91.), (true, 1, 1));
+        assert_eq!(tick(618000, 91.), (true, 1, 0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incident_retry_commits_event_and_history_once_even_after_recovery() {
+        let (state, dir) = test_state();
+        state
+            .alert_engine
+            .blocking_lock()
+            .update_config(AlertConfig {
+                cpu_duration_secs: 0,
+                ..Default::default()
+            });
+        let disk = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+        let t = 1_700_000_000_000;
+        let mut c = FakeCollector(test_snapshot(t));
+        take_sample(&state, &mut c, ProcessScan::Skip);
+        disk.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'write failed'); END;").unwrap();
+        c.0.cpu.total_pct = 91.;
+        c.0.timestamp += 2000;
+        let (s, events) = take_sample(&state, &mut c, ProcessScan::Skip);
+        assert!(events.is_empty() && s.storage_degraded);
+        assert_eq!(s.active_alerts.len(), 1);
+        save_quiet_history(&state).unwrap();
+        assert!(state.storage.degraded());
+        assert_eq!(
+            disk.query_row("SELECT count(*) FROM samples_raw", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        disk.execute_batch("DROP TRIGGER fail").unwrap();
+        c.0.cpu.total_pct = 5.;
+        c.0.timestamp += 2000;
+        let (s, events) = take_sample(&state, &mut c, ProcessScan::Skip);
+        assert!(!s.storage_degraded);
+        assert_eq!(
+            events.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [
+                model::EventKind::AlertTriggered,
+                model::EventKind::AlertResolved
+            ]
+        );
+        assert!(events[0].id > 0 && events[1].id > events[0].id);
+        assert_eq!(events[0].timestamp, t + 2000);
+        c.0.timestamp += 2000;
+        assert!(take_sample(&state, &mut c, ProcessScan::Skip).1.is_empty());
+        assert_eq!(state.storage.query_events(10).unwrap().len(), 2);
+        assert_eq!(
+            disk.query_row("SELECT count(*) FROM samples_raw", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oom_after_pressure_subsides_persists_context_before_next_tick() {
+        struct Oom(FakeCollector);
+        impl PlatformCollector for Oom {
+            fn boot_id(&self) -> String {
+                "test".into()
+            }
+            fn collect(&mut self, scan: ProcessScan) -> CollectionResult {
+                let mut sample = self.0.collect(scan);
+                sample.oom_events.push(collector::OomEvent {
+                    process_name: None,
+                    pid: None,
+                    detail: "killed".into(),
+                });
+                sample
+            }
+            fn top_processes_now(&mut self) -> TopProcesses {
+                Default::default()
+            }
+        }
+        let (state, dir) = test_state();
+        let t = 1_700_000_000_000;
+        state
+            .storage
+            .record_snapshot(&test_snapshot(t), false)
+            .unwrap();
+        let (snapshot, events) = take_sample(
+            &state,
+            &mut Oom(FakeCollector(test_snapshot(t + 2000))),
+            ProcessScan::Skip,
+        );
+        assert!(snapshot.active_alerts.is_empty());
+        assert_eq!(events.len(), 1);
+        let disk = Storage::open(&dir.join("test.db"), 2, 7).unwrap();
+        assert_eq!(disk.query_history("15m", t + 2000).unwrap().points.len(), 2);
+        assert_eq!(disk.query_events(5).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

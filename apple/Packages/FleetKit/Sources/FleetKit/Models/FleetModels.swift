@@ -43,6 +43,11 @@ public enum EventKind: String, Codable, Sendable {
 }
 
 public struct HealthResponse: Codable, Sendable {
+    public let sampleIntervalSecs: UInt64?
+    public let sampleAgeMs: UInt64?
+    public let storageDegraded: Bool?
+    public let droppedRecords: UInt64?
+    public let samplerErrors: UInt64?
     public let status: String
     public let version: String
     public let hostname: String
@@ -67,6 +72,9 @@ public struct HostInfo: Codable, Sendable, Equatable {
 }
 
 public struct HostSnapshot: Codable, Sendable {
+    /// Absent on agents predating scoped details. False means the lists are cached.
+    public let processesScanned: Bool?
+    public let storageDegraded: Bool?
     public let timestamp: Int64
     public let host: HostInfo
     public let cpu: CpuMetrics
@@ -247,8 +255,8 @@ public struct HistoryPoint: Codable, Sendable, Identifiable {
         self.diskWriteBps = snapshot.disks.totalWriteBps
         self.netUpBps = snapshot.network.uploadBps
         self.netDownBps = snapshot.network.downloadBps
-        self.topCpuProc = snapshot.cpu.topProcesses.first?.name
-        self.topMemProc = snapshot.memory.topProcesses.first?.name
+        self.topCpuProc = snapshot.processesScanned == false ? nil : snapshot.cpu.topProcesses.first?.name
+        self.topMemProc = snapshot.processesScanned == false ? nil : snapshot.memory.topProcesses.first?.name
     }
 }
 
@@ -265,11 +273,13 @@ extension HistoryPoint {
 
 /// The part of a snapshot the app needs while nobody has this host's details open.
 public struct HostSummary: Codable, Sendable {
+    public let storageDegraded: Bool?
     public let point: HistoryPoint
     public let pressureLevel: PressureLevel
     public let activeAlerts: [ActiveAlert]
 
     public init(from snapshot: HostSnapshot) {
+        self.storageDegraded = snapshot.storageDegraded
         self.point = HistoryPoint(from: snapshot)
         self.pressureLevel = snapshot.memory.pressureLevel
         self.activeAlerts = snapshot.activeAlerts

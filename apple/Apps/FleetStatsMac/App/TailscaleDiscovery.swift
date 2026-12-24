@@ -79,19 +79,27 @@ enum TailscaleDiscovery {
         }
         let portsToProbe = candidatePorts
 
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        cfg.timeoutIntervalForResource = 2.0
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
         return await withTaskGroup(of: DiscoveredTailscalePeer.self) { group in
-            for peer in rawPeers {
+            var results: [DiscoveredTailscalePeer] = []
+            // At most four peers, with up to seven candidate ports each.
+            for (index, peer) in rawPeers.enumerated() {
+                if Task.isCancelled { group.cancelAll(); return [] }
+                if index >= 4, let completed = await group.next() { results.append(completed) }
                 group.addTask {
                     var updated = peer
                     if peer.isOnline {
-                        let (status, foundPort) = await probeFleetdPorts(ip: peer.ipv4, ports: portsToProbe)
+                        let (status, foundPort) = await probeFleetdPorts(ip: peer.ipv4, ports: portsToProbe, session: session)
                         updated.fleetdStatus = status
                         updated.detectedPort = foundPort
                     }
                     return updated
                 }
             }
-            var results: [DiscoveredTailscalePeer] = []
             for await peer in group {
                 results.append(peer)
             }
@@ -114,14 +122,14 @@ enum TailscaleDiscovery {
         }
     }
 
-    private static func probeFleetdPorts(ip: String, ports: [Int]) async -> (PeerFleetdStatus, Int) {
+    private static func probeFleetdPorts(ip: String, ports: [Int], session: URLSession) async -> (PeerFleetdStatus, Int) {
         let defaultPort = ports.first ?? 9470
         guard !ip.isEmpty else { return (.none, defaultPort) }
 
         return await withTaskGroup(of: (Int, PeerFleetdStatus).self) { group in
             for p in ports {
                 group.addTask {
-                    let st = await probeFleetd(ip: ip, port: p)
+                    let st = await probeFleetd(ip: ip, port: p, session: session)
                     return (p, st)
                 }
             }
@@ -147,16 +155,10 @@ enum TailscaleDiscovery {
         }
     }
 
-    private static func probeFleetd(ip: String, port: Int) async -> PeerFleetdStatus {
+    private static func probeFleetd(ip: String, port: Int, session: URLSession) async -> PeerFleetdStatus {
         guard !ip.isEmpty, let url = URL(string: "http://\(ip):\(port)/v1/health") else {
             return .none
         }
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 1.5
-        cfg.timeoutIntervalForResource = 2.0
-        let session = URLSession(configuration: cfg)
-        defer { session.invalidateAndCancel() }
-
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("1", forHTTPHeaderField: "X-FleetStats")

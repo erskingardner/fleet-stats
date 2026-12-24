@@ -152,6 +152,7 @@ unsafe extern "C" {
     fn mach_host_self() -> u32;
     fn mach_task_self() -> u32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     fn host_processor_info(
         host: u32,
@@ -249,6 +250,7 @@ pub struct MacosCollector {
     prev_core_ticks: Vec<[u32; CPU_STATE_MAX]>,
     pids_buf: Vec<i32>,
     prev_scan_at: Option<Instant>,
+    prev_scan_ticks: Option<u64>,
     prev_procs: HashMap<u32, ProcessTotals>,
     top_processes: TopProcesses,
     uid_cache: HashMap<u32, String>,
@@ -311,6 +313,7 @@ impl MacosCollector {
             prev_core_ticks: Vec::new(),
             pids_buf: Vec::new(),
             prev_scan_at: None,
+            prev_scan_ticks: None,
             prev_procs: HashMap::new(),
             top_processes: TopProcesses::default(),
             uid_cache: HashMap::new(),
@@ -411,6 +414,9 @@ impl MacosCollector {
         }
 
         let now = Instant::now();
+        let last_scan = self
+            .prev_scan_ticks
+            .replace(unsafe { mach_absolute_time() });
         let dt_secs = self
             .prev_scan_at
             .replace(now)
@@ -446,12 +452,12 @@ impl MacosCollector {
             let pid_u32 = pid as u32;
             let totals = ProcessTotals {
                 cpu_ns,
-                disk_read: usage.ri_diskio_bytesread,
-                disk_write: usage.ri_diskio_byteswritten,
+                started: usage.ri_proc_start_abstime,
+                disk: Some((usage.ri_diskio_bytesread, usage.ri_diskio_byteswritten)),
             };
             if dt_secs > 0.05 {
                 let (cpu_pct, read_bps, write_bps) =
-                    totals.rates_since(self.prev_procs.get(&pid_u32), dt_secs);
+                    totals.rates_since(self.prev_procs.get(&pid_u32), last_scan, dt_secs);
                 if cpu_pct >= 0.05 {
                     cpu_candidates.push(CpuCandidate {
                         pid: pid_u32,
@@ -481,6 +487,14 @@ impl MacosCollector {
             next_prev.insert(pid_u32, totals);
         }
 
+        // A PID may be reused even between two traffic polls. Discard its
+        // old network baseline whenever the process identity changes.
+        self.prev_nettop.retain(|pid, _| {
+            self.prev_procs
+                .get(pid)
+                .zip(next_prev.get(pid))
+                .is_some_and(|(previous, current)| previous.started == current.started)
+        });
         self.prev_procs = next_prev;
 
         top_k_by(&mut cpu_candidates, TOP_PROCESS_LIMIT, |a, b| {
@@ -1014,6 +1028,7 @@ impl PlatformCollector for MacosCollector {
             disks,
             network,
             active_alerts: Vec::new(),
+            storage_degraded: false,
             processes_scanned: scan != ProcessScan::Skip,
         };
 
@@ -1611,7 +1626,11 @@ fn compute_nettop_rates(
             total_bps,
         });
     }
-    out.sort_by(|a, b| b.total_bps.cmp(&a.total_bps).then_with(|| a.pid.cmp(&b.pid)));
+    out.sort_by(|a, b| {
+        b.total_bps
+            .cmp(&a.total_bps)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
     out.truncate(12);
     out
 }

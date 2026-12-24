@@ -158,22 +158,26 @@ private struct ChartGrid: Shape {
     }
 }
 
-/// One history series as a smooth line, or as the area between that line and the baseline.
-private struct ChartSeries: Shape {
-    enum Form { case line, area }
-
-    let form: Form
+/// Construct the spline once per series and share it between the fill and line.
+private struct ChartSeries<Fill: ShapeStyle>: View {
     let points: [HistoryPoint]
     let maxY: Double
-    let value: @Sendable (HistoryPoint) -> Double
+    let fill: Fill?
+    let stroke: Color
+    let style: StrokeStyle
+    let value: (HistoryPoint) -> Double
 
-    nonisolated func path(in rect: CGRect) -> Path {
-        let pts = ChartCurve.plotPoints(from: points, maxY: maxY, plotRect: rect, value: value)
-        guard pts.count >= 2 else { return Path() }
-        let line = ChartCurve.monotonePath(through: pts)
-        switch form {
-        case .line: return line
-        case .area: return ChartCurve.closedAreaPath(from: line, pts: pts, baselineY: rect.maxY)
+    var body: some View {
+        GeometryReader { proxy in
+            let rect = CGRect(origin: .zero, size: proxy.size)
+            let pts = ChartCurve.plotPoints(from: points, maxY: maxY, plotRect: rect, value: value)
+            if pts.count >= 2 {
+                let line = ChartCurve.monotonePath(through: pts)
+                if let fill {
+                    ChartCurve.closedAreaPath(from: line, pts: pts, baselineY: rect.maxY).fill(fill)
+                }
+                line.stroke(stroke, style: style)
+            }
         }
     }
 }
@@ -235,14 +239,12 @@ public struct MetricSparkline: View, AXChartDescriptorRepresentable {
     public var body: some View {
         HStack(spacing: 5) {
             ChartPlot {
-                ChartSeries(form: .area, points: points, maxY: maxY) { $0[keyPath: valueKeyPath] }
-                    .fill(LinearGradient(
-                        colors: [tint.opacity(0.32), tint.opacity(0.03)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ))
-                ChartSeries(form: .line, points: points, maxY: maxY) { $0[keyPath: valueKeyPath] }
-                    .stroke(tint, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+                ChartSeries(points: points, maxY: maxY, fill: LinearGradient(
+                    colors: [tint.opacity(0.32), tint.opacity(0.03)],
+                    startPoint: .top, endPoint: .bottom
+                ), stroke: tint, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)) {
+                    $0[keyPath: valueKeyPath]
+                }
             }
 
             VStack(alignment: .leading, spacing: 0) {
@@ -341,12 +343,10 @@ public struct DualThroughputChart: View, AXChartDescriptorRepresentable {
         let lineStyle = StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
         HStack(spacing: 5) {
             ChartPlot {
-                ChartSeries(form: .area, points: points, maxY: ceiling) { Double($0[keyPath: secondaryValue]) }
-                    .fill(secondaryColor.opacity(0.18))
-                ChartSeries(form: .line, points: points, maxY: ceiling) { Double($0[keyPath: secondaryValue]) }
-                    .stroke(secondaryColor, style: lineStyle)
-                ChartSeries(form: .line, points: points, maxY: ceiling) { Double($0[keyPath: primaryValue]) }
-                    .stroke(primaryColor, style: lineStyle)
+                ChartSeries(points: points, maxY: ceiling, fill: secondaryColor.opacity(0.18),
+                            stroke: secondaryColor, style: lineStyle) { Double($0[keyPath: secondaryValue]) }
+                ChartSeries<Color>(points: points, maxY: ceiling, fill: nil,
+                                   stroke: primaryColor, style: lineStyle) { Double($0[keyPath: primaryValue]) }
             }
 
             VStack(alignment: .leading, spacing: 0) {

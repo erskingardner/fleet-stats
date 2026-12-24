@@ -60,6 +60,24 @@ public final class FleetClient: Sendable {
         try await get(path: "/v1/snapshot", host: host, token: token)
     }
 
+    enum Detail: String { case usage, network, closed }
+
+    /// HEAD renews (or releases) a single viewer without downloading another copy
+    /// of the full snapshot just received on the stream.
+    func requestDetails(
+        host: FleetHostConfig, token: String, detail: Detail,
+        viewer: UUID, sequence: UInt64, needsBody: Bool
+    ) async throws -> HostSnapshot? {
+        let path = "/v1/snapshot?detail=\(detail.rawValue)&viewer=\(viewer.uuidString)&seq=\(sequence)"
+        if needsBody { return try await get(path: path, host: host, token: token) }
+        var request = URLRequest(url: try validatedURL(path: path, host: host))
+        request.httpMethod = "HEAD"
+        applyClientHeaders(to: &request, token: token)
+        let (_, response) = try await session.data(for: request)
+        try Self.validateHTTP(response)
+        return nil
+    }
+
     public func fetchHistory(
         host: FleetHostConfig,
         token: String = "",
@@ -95,48 +113,26 @@ public final class FleetClient: Sendable {
         req.httpBody = try FleetJSON.makeEncoder().encode(config)
 
         let (data, response) = try await session.data(for: req)
-        try validateHTTP(response)
+        try Self.validateHTTP(response)
         return try FleetJSON.makeDecoder().decode(AlertConfig.self, from: data)
     }
 
     /// Streams a full snapshot first and mostly summaries after that. Older agents ignore `detail`
     /// and always send full snapshots.
     public func stream(host: FleetHostConfig, token: String = "") -> AsyncThrowingStream<StreamMessage, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                let url: URL
-                do {
-                    url = try validatedURL(path: "/v1/stream?detail=summary", host: host)
-                } catch {
-                    continuation.finish(throwing: error)
-                    return
-                }
+        AsyncThrowingStream(bufferingPolicy: .bufferingOldest(64)) { continuation in
+            do {
+                let url = try validatedURL(path: "/v1/stream?detail=summary", host: host)
                 var req = URLRequest(url: url)
                 applyClientHeaders(to: &req, token: token)
                 req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 req.cachePolicy = .reloadIgnoringLocalCacheData
-
-                do {
-                    let (bytes, response) = try await streamSession.bytes(for: req)
-                    try validateHTTP(response)
-                    let decoder = FleetJSON.makeDecoder()
-
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst(5).drop(while: { $0 == " " || $0 == "\t" })
-                        guard !payload.isEmpty else { continue }
-                        if let msg = try? decoder.decode(StreamMessage.self, from: Data(payload.utf8)) {
-                            continuation.yield(msg)
-                        }
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in
-                task.cancel()
+                let task = streamSession.dataTask(with: req)
+                task.delegate = StreamReceiver(continuation)
+                continuation.onTermination = { [weak task] _ in task?.cancel() }
+                task.resume()
+            } catch {
+                continuation.finish(throwing: error)
             }
         }
     }
@@ -146,7 +142,7 @@ public final class FleetClient: Sendable {
         var req = URLRequest(url: url)
         applyClientHeaders(to: &req, token: token)
         let (data, response) = try await session.data(for: req)
-        try validateHTTP(response)
+        try Self.validateHTTP(response)
         return try FleetJSON.makeDecoder().decode(T.self, from: data)
     }
 
@@ -197,7 +193,7 @@ public final class FleetClient: Sendable {
         return url
     }
 
-    private func validateHTTP(_ response: URLResponse) throws {
+    fileprivate static func validateHTTP(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else {
             throw FleetClientError.network("Non-HTTP response")
         }
@@ -207,5 +203,82 @@ public final class FleetClient: Sendable {
         guard (200..<300).contains(http.statusCode) else {
             throw FleetClientError.httpStatus(http.statusCode)
         }
+    }
+}
+
+/// A single delegate per stream. URLSession serializes callbacks on its default
+/// delegate queue. Cancellation touches only the URLSessionTask.
+private final class StreamReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let continuation: AsyncThrowingStream<StreamMessage, Error>.Continuation
+    private var parser = StreamParser()
+
+    init(_ continuation: AsyncThrowingStream<StreamMessage, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        do {
+            try FleetClient.validateHTTP(response)
+            completionHandler(.allow)
+        } catch {
+            continuation.finish(throwing: error)
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        do {
+            try parser.receive(data) { [continuation] message in
+                if case .dropped = continuation.yield(message) {
+                    // Reconnect and catch up events instead of creating a silent gap.
+                    throw FleetClientError.network("Fell behind the telemetry stream.")
+                }
+            }
+        } catch {
+            continuation.finish(throwing: error)
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        continuation.finish(throwing: error)
+    }
+}
+
+/// fleetd emits one JSON value per data line. Process URLSession chunks as
+/// bytes, retaining only an unfinished line across callbacks.
+struct StreamParser {
+    private let decoder = FleetJSON.makeDecoder()
+    private var partial = Data()
+    static let maxLineBytes = 2 * 1024 * 1024
+
+    mutating func receive(_ data: Data, emit: (StreamMessage) throws -> Void) throws {
+        var rest = data[...]
+        while !rest.isEmpty {
+            let end = rest.firstIndex(of: 10) ?? rest.endIndex
+            let bytes = rest[..<end]
+            guard bytes.count <= Self.maxLineBytes - partial.count else {
+                throw FleetClientError.network("Telemetry line too large.")
+            }
+            if end == rest.endIndex {
+                partial.append(bytes)
+                return
+            }
+            if partial.isEmpty {
+                try decode(bytes, emit: emit)
+            } else {
+                partial.append(bytes)
+                try decode(partial, emit: emit)
+                partial.removeAll(keepingCapacity: false)
+            }
+            rest = rest[(end + 1)...]
+        }
+    }
+
+    private func decode(_ line: Data, emit: (StreamMessage) throws -> Void) throws {
+        guard line.starts(with: "data:".utf8),
+              let message = try? decoder.decode(StreamMessage.self, from: line.dropFirst(5)) else { return }
+        try emit(message)
     }
 }

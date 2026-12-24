@@ -10,7 +10,13 @@ public final class HostRuntimeState {
         didSet {
             let nextOs = snapshot?.host.os
             if hostOs != nextOs { hostOs = nextOs }
-            summary = snapshot.map(HostSummary.init(from:))
+            if let snapshot {
+                if (oldValue != nil && oldValue?.host.bootId != snapshot.host.bootId) || snapshot.timestamp > (summary?.point.timestamp ?? .min) {
+                    summary = HostSummary(from: snapshot)
+                }
+            } else {
+                summary = nil
+            }
         }
     }
     /// The newest values, whichever kind of message brought them.
@@ -30,7 +36,69 @@ public final class HostRuntimeState {
     public var alertConfig: AlertConfig?
     public var agentVersion: String?
     public var lastSeenAt: Date?
-    @ObservationIgnored var isRefreshingSnapshot = false
+    @ObservationIgnored var detailRequest: Task<Void, Never>?
+    var isRefreshingSnapshot: Bool { detailRequest != nil }
+    @ObservationIgnored var historyRequests: [HistoryWindow: Task<Void, Never>] = [:]
+    @ObservationIgnored var eventRequest: Task<Void, Never>?
+    @ObservationIgnored var seed: Task<Void, Never>?
+    @ObservationIgnored var streamAttempt: Task<Void, Error>?
+    @ObservationIgnored var loadedWindow: HistoryWindow?
+    @ObservationIgnored var watchdog: Task<Void, Never>?
+    @ObservationIgnored var generation: UInt64 = 0
+    @ObservationIgnored var lastSample: ContinuousClock.Instant?
+    @ObservationIgnored var lastStreamTimestamp: Int64?
+    @ObservationIgnored var sampleInterval = 2
+    @ObservationIgnored var eventHighWater: Int64?
+    @ObservationIgnored var eventsSeeded = false
+    @ObservationIgnored var liveLimit = 240
+    @ObservationIgnored var recentWindows: [HistoryWindow] = []
+
+    func cancelRequests() {
+        generation &+= 1
+        streamAttempt?.cancel()
+        streamAttempt = nil
+        loadedWindow = nil
+        detailRequest?.cancel()
+        detailRequest = nil
+        seed?.cancel()
+        seed = nil
+        watchdog?.cancel()
+        watchdog = nil
+        eventRequest?.cancel()
+        eventRequest = nil
+        historyRequests.values.forEach { $0.cancel() }
+        historyRequests.removeAll()
+    }
+
+    func trimCharts() {
+        liveLimit = 30
+        loadedWindow = nil
+        livePoints = Array(livePoints.suffix(liveLimit))
+        streamedLivePoints = Array(streamedLivePoints.suffix(liveLimit))
+        historyByWindow.removeAll()
+        recentWindows.removeAll()
+        historyRequests.values.forEach { $0.cancel() }
+        historyRequests.removeAll()
+    }
+
+    func sampleDeadline(since connectionStart: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        max(connectionStart, lastSample ?? connectionStart) + .seconds(max(10, sampleInterval * 3))
+    }
+
+    func beginBoot() {
+        detailRequest?.cancel()
+        detailRequest = nil
+        historyRequests.values.forEach { $0.cancel() }
+        historyRequests.removeAll()
+        recentWindows.removeAll()
+        loadedWindow = nil
+        lastStreamTimestamp = nil
+        lastSample = nil
+        livePoints = []
+        streamedLivePoints = []
+        historyByWindow = [:]
+        snapshot = nil
+    }
     @ObservationIgnored private var streamedLivePoints: [HistoryPoint] = []
 
     public init() {}
@@ -102,17 +170,39 @@ public struct FleetNotificationPayload: Sendable {
     public let body: String
 }
 
+/// Only connection setup and short requests hold permits. Healthy long-lived
+/// streams release theirs on the first frame.
+@MainActor
+private final class RequestGate {
+    private var available = 8
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func enter() async {
+        if available > 0 { available -= 1; return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func leave() {
+        if waiting.isEmpty { available += 1 }
+        else { waiting.removeFirst().resume() }
+    }
+}
+
 @Observable
 @MainActor
 public final class FleetStore {
     public var hosts: [FleetHostConfig] = []
     public var states: [UUID: HostRuntimeState] = [:]
-    public var selectedHostID: UUID?
-    public var selectedTab: MetricTab = .cpu
+    public var selectedHostID: UUID? { didSet { updateViewer() } }
+    public var selectedTab: MetricTab = .cpu { didSet { updateViewer() } }
     public var selectedWindow: HistoryWindow = .live
-    public var showingEvents: Bool = false
-    /// While true, the selected host is asked for a full snapshot after every message it streams.
-    public var isShowingDetails: Bool = false
+    public var showingEvents: Bool = false { didSet { updateViewer() } }
+    public var isShowingDetails: Bool = false { didSet { updateViewer() } }
+    @ObservationIgnored private var viewing: (host: FleetHostConfig, mode: FleetClient.Detail)?
+    private let viewer = UUID()
+    @ObservationIgnored private var sequence: UInt64 = 0
+    private let connecting = RequestGate()
+    private let loading = RequestGate()
 
     /// Per-host timestamp watermark (epoch ms); events at or before this are cleared/read.
     public var clearedBeforeMs: [UUID: Int64] = [:]
@@ -126,7 +216,6 @@ public final class FleetStore {
     private let unauthorizedRetryDelay: Duration
     private var streamTasks: [UUID: Task<Void, Never>] = [:]
     private var offlineNotified: Set<UUID> = []
-    private var seenEventIDs: [UUID: Set<Int64>] = [:]
     private let hostsDefaultsKey = "com.fleetstats.hosts.v1"
     private let clearedDefaultsKey = "com.fleetstats.clearedBeforeMs.v1"
 
@@ -297,10 +386,8 @@ public final class FleetStore {
     }
 
     public func stopAllStreams() {
-        for (_, task) in streamTasks {
-            task.cancel()
-        }
-        streamTasks.removeAll()
+        isShowingDetails = false
+        for id in Array(states.keys) { stopStreaming(hostID: id) }
     }
 
     public func addHost(name: String, address: String, port: Int, token: String = "") -> FleetHostConfig {
@@ -326,6 +413,13 @@ public final class FleetStore {
 
     public func updateHost(_ host: FleetHostConfig, newToken: String? = nil, clearToken: Bool = false) {
         guard let idx = hosts.firstIndex(where: { $0.id == host.id }) else { return }
+        let previous = hosts[idx]
+        stopStreaming(hostID: host.id)
+        if previous.address != host.address || previous.port != host.port {
+            states[host.id] = HostRuntimeState()
+            clearedBeforeMs.removeValue(forKey: host.id)
+            persistClearedWatermarks()
+        }
         hosts[idx] = host
         if clearToken {
             KeychainStore.deleteToken(for: host.id)
@@ -338,7 +432,6 @@ public final class FleetStore {
             }
         }
         persistHosts()
-        stopStreaming(hostID: host.id)
         if host.enabled {
             startStreaming(host: host)
         } else {
@@ -364,62 +457,173 @@ public final class FleetStore {
     }
 
     public func refreshHealth(for hostID: UUID) async {
-        guard let host = hosts.first(where: { $0.id == hostID }),
+        guard let host = hosts.first(where: { $0.id == hostID && $0.enabled }),
               let state = states[hostID] else { return }
-        let token = tokenLoader(hostID) ?? ""
-        if let health = try? await client.fetchHealth(host: host, token: token) {
-            state.agentVersion = health.version
+        let generation = state.generation
+        let lastSample = state.lastSample
+        await loading.enter()
+        defer { loading.leave() }
+        guard !Task.isCancelled, state.generation == generation,
+              let health = try? await client.fetchHealth(host: host, token: tokenLoader(hostID) ?? ""),
+              !Task.isCancelled, state.generation == generation else { return }
+        state.agentVersion = health.version
+        state.sampleInterval = Int(min(86_400, max(1, health.sampleIntervalSecs ?? 2)))
+        if health.status == "stale", lastSample == state.lastSample {
+            markDisconnected(host: host, reason: "Agent is reachable but its samples are stale.")
         }
     }
 
-    /// Starts a request for full details and returns at once, so that a slow host cannot hold up
-    /// alerts, history or anything else.
+    private func releaseViewer() {
+        guard let old = viewing else { return }
+        viewing = nil
+        guard let state = states[old.host.id] else { return }
+        state.detailRequest?.cancel()
+        state.detailRequest = nil
+        state.trimCharts()
+        guard state.snapshot?.processesScanned != nil else { return }
+        sequence &+= 1
+        let token = tokenLoader(old.host.id) ?? ""
+        Task { [client, viewer, sequence] in
+            _ = try? await client.requestDetails(host: old.host, token: token, detail: .closed,
+                                                 viewer: viewer, sequence: sequence, needsBody: false)
+        }
+    }
+
+    private func updateViewer() {
+        guard isShowingDetails, !showingEvents, let host = selectedHost,
+              host.enabled, let state = states[host.id] else {
+            releaseViewer()
+            return
+        }
+        let mode: FleetClient.Detail = selectedTab == .network ? .network : .usage
+        if let old = viewing, old.host == host, old.mode == mode { return }
+        if viewing?.host != host {
+            releaseViewer()
+        } else {
+            state.detailRequest?.cancel()
+            state.detailRequest = nil
+        }
+        viewing = (host, mode)
+        state.liveLimit = 240
+        if state.snapshot != nil { refreshSnapshot(for: host.id) }
+    }
+
     public func refreshSnapshot(for hostID: UUID) {
         guard let host = hosts.first(where: { $0.id == hostID && $0.enabled }) else { return }
         refreshSnapshot(host: host, token: tokenLoader(hostID) ?? "")
     }
 
-    private func refreshSnapshot(host: FleetHostConfig, token: String) {
-        // A host that is slow to answer gets one request at a time.
+    private func refreshSnapshot(host: FleetHostConfig, token: String, fullFrame: Bool = false) {
         guard let state = states[host.id], !state.isRefreshingSnapshot else { return }
-        state.isRefreshingSnapshot = true
-        Task {
-            defer { state.isRefreshingSnapshot = false }
-            guard let snapshot = try? await client.fetchSnapshot(host: host, token: token),
-                  // The stream may have delivered this snapshot already, or something newer.
-                  snapshot.timestamp != state.snapshot?.timestamp,
-                  snapshot.timestamp >= state.summary?.point.timestamp ?? 0 else { return }
-            state.snapshot = snapshot
+        let generation = state.generation
+        let bootID = state.snapshot?.host.bootId
+        let modern = state.snapshot?.processesScanned != nil
+        let mode = viewing?.host.id == host.id ? viewing?.mode ?? .usage : .usage
+        sequence &+= 1
+        state.detailRequest = Task { [sequence] in
+            defer { if !Task.isCancelled { state.detailRequest = nil } }
+            let reply: HostSnapshot?
+            if modern {
+                reply = try? await client.requestDetails(host: host, token: token, detail: mode,
+                    viewer: viewer, sequence: sequence, needsBody: !fullFrame)
+            } else {
+                reply = try? await client.fetchSnapshot(host: host, token: token)
+            }
+            guard !Task.isCancelled, state.generation == generation, hosts.contains(host),
+                  let reply, bootID == nil || reply.host.bootId == bootID,
+                  state.snapshot == nil || state.snapshot?.host.bootId == reply.host.bootId,
+                  reply.timestamp > (state.snapshot?.timestamp ?? .min) else { return }
+            // A useful detail can lag the newest summary. The snapshot observer
+            // advances summary and alert state only when the reply is newer.
+            state.snapshot = reply
         }
     }
 
     public func refreshHistory(for hostID: UUID, window: HistoryWindow) async {
-        guard let host = hosts.first(where: { $0.id == hostID }),
+        guard let host = hosts.first(where: { $0.id == hostID && $0.enabled }),
               let state = states[hostID] else { return }
-        let token = tokenLoader(hostID) ?? ""
-        do {
-            let resp = try await client.fetchHistory(host: host, token: token, window: window)
+        if let pending = state.historyRequests[window] { return await pending.value }
+        let generation = state.generation
+        let task = Task {
+            defer {
+                if !Task.isCancelled, state.generation == generation { state.historyRequests[window] = nil }
+            }
+            await loading.enter()
+            defer { loading.leave() }
+            guard !Task.isCancelled, let resp = try? await client.fetchHistory(
+                host: host, token: tokenLoader(hostID) ?? "", window: window
+            ), !Task.isCancelled, state.generation == generation, hosts.contains(host) else { return }
+            state.loadedWindow = window
             if window == .live {
                 state.mergeLiveHistory(resp.points)
             } else {
+                state.recentWindows.removeAll { $0 == window }
+                state.recentWindows.append(window)
+                if state.recentWindows.count > 2 {
+                    state.historyByWindow[state.recentWindows.removeFirst()] = nil
+                }
                 state.historyByWindow[window] = resp.points
             }
-        } catch {
-            // Keep existing cached chart data
         }
+        state.historyRequests[window] = task
+        await task.value
     }
 
     public func refreshEvents(for hostID: UUID) async {
-        guard let host = hosts.first(where: { $0.id == hostID }),
+        guard let host = hosts.first(where: { $0.id == hostID && $0.enabled }),
               let state = states[hostID] else { return }
-        let token = tokenLoader(hostID) ?? ""
-        do {
-            let fetched = try await client.fetchEvents(host: host, token: token, limit: 80)
-            state.events = fetched
-            seenEventIDs[hostID] = Set(fetched.map(\.id))
-        } catch {
-            // Keep existing cached events
+        if let pending = state.eventRequest { return await pending.value }
+        let generation = state.generation
+        let task = Task {
+            defer { if state.generation == generation { state.eventRequest = nil } }
+            await loading.enter()
+            defer { loading.leave() }
+            guard !Task.isCancelled, let fetched = try? await client.fetchEvents(
+                host: host, token: tokenLoader(hostID) ?? "", limit: 80
+            ), !Task.isCancelled, state.generation == generation, hosts.contains(host) else { return }
+            mergeEvents(fetched, state: state, host: host, fromStream: false)
         }
+        state.eventRequest = task
+        await task.value
+    }
+
+    public func refreshAllEvents() async {
+        await withTaskGroup(of: Void.self) { group in
+            for host in hosts where host.enabled {
+                group.addTask { await self.refreshEvents(for: host.id) }
+            }
+        }
+    }
+
+    private func mergeEvents(_ incoming: [FleetEvent], state: HostRuntimeState,
+                             host: FleetHostConfig, fromStream: Bool) {
+        let watermark = state.eventHighWater
+        var ids = Set(state.events.map(\.id))
+        var added: [FleetEvent] = []
+        for event in incoming where ids.insert(event.id).inserted {
+            added.append(event)
+            if (fromStream || state.eventsSeeded), event.id > (watermark ?? 0),
+               event.kind != .alertResolved, event.timestamp > (clearedBeforeMs[host.id] ?? 0) {
+                onNotification?(FleetNotificationPayload(
+                    hostId: host.id, hostName: host.name, metricTab: metricTab(for: event.metric),
+                    severity: event.severity, title: "\(host.name): \(event.title)", body: event.detail
+                ))
+            }
+        }
+        if !fromStream { state.eventsSeeded = true }
+        // A live event can overtake a catch-up response. Only complete pages
+        // advance the watermark. The visible list deduplicates newer arrivals.
+        if !fromStream {
+            state.eventHighWater = max(watermark ?? 0, incoming.map(\.id).max() ?? 0)
+        }
+        guard !added.isEmpty else { return }
+        let sorted = (added + state.events).sorted {
+            $0.timestamp == $1.timestamp ? $0.id > $1.id : $0.timestamp > $1.timestamp
+        }
+        if sorted.count > 100 {
+            state.eventHighWater = max(state.eventHighWater ?? 0, sorted.dropFirst(100).map(\.id).max() ?? 0)
+        }
+        state.events = Array(sorted.prefix(100))
     }
 
     public func loadAlertConfig(for hostID: UUID) async -> AlertConfig? {
@@ -448,113 +652,137 @@ public final class FleetStore {
 
     private func startStreaming(host: FleetHostConfig) {
         stopStreaming(hostID: host.id)
-        let hostID = host.id
-        // Cache the token across ordinary network retries to avoid repeated Keychain IPC on
-        // offline hosts; reload on 401 unauthorized so transient Keychain locks recover.
-        var token = tokenLoader(hostID) ?? ""
-        streamTasks[hostID] = Task { [weak self] in
-            var backoffSecs: UInt64 = 1
+        let id = host.id
+        guard let state = states[id] else { return }
+        state.liveLimit = 30
+        updateViewer()
+        var token = tokenLoader(id) ?? ""
+        streamTasks[id] = Task { [weak self] in
+            var backoff: UInt64 = 1
+            var startupDelays: [Duration] = host.isLocal && state.lastSample == nil
+                ? [.milliseconds(10), .milliseconds(25), .milliseconds(50), .milliseconds(100), .milliseconds(200)] : []
             while !Task.isCancelled {
-                guard let self else { return }
-                guard let currentHost = self.hosts.first(where: { $0.id == hostID && $0.enabled }) else {
-                    return
-                }
-
-                var retryDelay: Duration = .seconds(backoffSecs)
-                var shouldAdvanceBackoff = true
-                do {
-                    var seedTask: Task<Void, Never>?
-                    defer { seedTask?.cancel() }
-
-                    do {
-                        for try await msg in self.client.stream(host: currentHost, token: token) {
-                            if Task.isCancelled { return }
-                            backoffSecs = 1
-                            // Seed agent version, recent history & events only after the stream connects,
-                            // avoiding 3 doomed HTTP requests per reconnect tick on offline hosts.
-                            if seedTask == nil {
-                                seedTask = Task { [weak self] in
-                                    await self?.refreshHealth(for: hostID)
-                                    await self?.refreshHistory(for: hostID, window: .live)
-                                    await self?.refreshEvents(for: hostID)
-                                }
-                            }
-                            self.handleStreamMessage(msg, for: currentHost)
-                            // Ask even after a full snapshot: an agent stops measuring each app's
-                            // traffic once nobody asks.
-                            if self.isShowingDetails, self.selectedHost?.id == hostID {
-                                self.refreshSnapshot(host: currentHost, token: token)
+                guard let self, self.hosts.contains(host), host.enabled else { return }
+                if !host.isLocal { await self.connecting.enter() }
+                var held = !host.isLocal
+                defer { if held { self.connecting.leave() } }
+                guard !Task.isCancelled else { return }
+                state.cancelRequests()
+                self.watchSamples(state: state)
+                var received = false
+                var reason = "Connection closed"
+                var unauthorized = false
+                let attempt = Task { @MainActor [self] in
+                    for try await msg in self.client.stream(host: host, token: token) {
+                        if Task.isCancelled { return }
+                        if held { self.connecting.leave(); held = false }
+                        if !received {
+                            received = true
+                            startupDelays.removeAll()
+                            state.seed = Task { [weak self] in
+                                await self?.refreshHealth(for: id)
+                                guard !Task.isCancelled else { return }
+                                await self?.refreshEvents(for: id)
+                                guard !Task.isCancelled, let self, self.viewing?.host.id == id,
+                                      state.loadedWindow != self.selectedWindow else { return }
+                                await self.refreshHistory(for: id, window: self.selectedWindow)
                             }
                         }
-                        // Stream ended cleanly; reconnect shortly
-                        self.markDisconnected(host: currentHost, reason: "Connection closed")
-                        retryDelay = .seconds(backoffSecs)
-                    } catch FleetClientError.unauthorized {
-                        self.states[hostID]?.status = .unauthorized
-                        token = self.tokenLoader(hostID) ?? ""
-                        retryDelay = self.unauthorizedRetryDelay
-                        shouldAdvanceBackoff = false
-                    } catch {
-                        if Task.isCancelled { return }
-                        self.markDisconnected(host: currentHost, reason: error.localizedDescription)
-                        retryDelay = .seconds(backoffSecs)
+                        let previous = state.lastSample
+                        self.handleStreamMessage(msg, for: host)
+                        if state.lastSample != previous { backoff = 1 }
+                        if self.viewing?.host.id == id {
+                            switch msg {
+                            case .snapshot:
+                                self.refreshSnapshot(host: host, token: token, fullFrame: true)
+                            case .summary:
+                                self.refreshSnapshot(host: host, token: token)
+                            case .event: break
+                            }
+                        }
                     }
                 }
+                state.streamAttempt = attempt
+                do {
+                    try await attempt.value
+                } catch FleetClientError.unauthorized {
+                    unauthorized = true
+                } catch {
+                    reason = error.localizedDescription
+                }
+                if held { self.connecting.leave(); held = false }
+                guard !Task.isCancelled else { return }
+                state.streamAttempt = nil
+                state.watchdog?.cancel()
+                if attempt.isCancelled { reason = "No new telemetry samples. Reconnecting…" }
+                if unauthorized {
+                    state.status = .unauthorized
+                    token = self.tokenLoader(id) ?? ""
+                    try? await Task.sleep(for: self.unauthorizedRetryDelay)
+                } else if !startupDelays.isEmpty {
+                    try? await Task.sleep(for: startupDelays.removeFirst())
+                } else {
+                    self.markDisconnected(host: host, reason: reason)
+                    try? await Task.sleep(for: .seconds(backoff))
+                    backoff = min(backoff * 2, 15)
+                }
+            }
+        }
+    }
 
-                try? await Task.sleep(for: retryDelay)
-                if shouldAdvanceBackoff {
-                    backoffSecs = min(backoffSecs * 2, 15)
+    /// Keepalives, alerts, and a replayed initial snapshot do not advance sample time.
+    private func watchSamples(state: HostRuntimeState) {
+        let start = ContinuousClock.now
+        state.watchdog = Task { [weak state] in
+            while !Task.isCancelled, let state {
+                let deadline = state.sampleDeadline(since: start)
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                if ContinuousClock.now >= state.sampleDeadline(since: start) {
+                    // Return to the ordinary retry loop, preserving its backoff
+                    // until a genuinely new sample has arrived.
+                    state.streamAttempt?.cancel()
+                    return
                 }
             }
         }
     }
 
     private func stopStreaming(hostID: UUID) {
-        streamTasks[hostID]?.cancel()
-        streamTasks.removeValue(forKey: hostID)
+        if viewing?.host.id == hostID { releaseViewer() }
+        streamTasks.removeValue(forKey: hostID)?.cancel()
+        states[hostID]?.cancelRequests()
     }
 
     func handleStreamMessage(_ msg: StreamMessage, for host: FleetHostConfig) {
         let state = states[host.id] ?? {
-            let s = HostRuntimeState()
-            states[host.id] = s
-            return s
+            let state = HostRuntimeState()
+            states[host.id] = state
+            return state
         }()
-
-        if state.status != .online {
-            state.status = .online
-        }
-        state.lastSeenAt = Date()
-        offlineNotified.remove(host.id)
-
+        let point: HistoryPoint
         switch msg {
         case .snapshot(let snap):
-            state.snapshot = snap
-            state.appendLivePoint(HistoryPoint(from: snap))
-        case .summary(let summary):
-            state.summary = summary
-            state.appendLivePoint(summary.point)
-        case .event(let ev):
-            var seen = seenEventIDs[host.id] ?? []
-            if seen.insert(ev.id).inserted {
-                seenEventIDs[host.id] = seen
-                state.events.insert(ev, at: 0)
-                if state.events.count > 100 {
-                    state.events.removeLast(state.events.count - 100)
-                }
-                if ev.kind == .oomKill || ev.kind == .unexpectedReboot || ev.kind == .alertTriggered {
-                    let tab = metricTab(for: ev.metric)
-                    onNotification?(FleetNotificationPayload(
-                        hostId: host.id,
-                        hostName: host.name,
-                        metricTab: tab,
-                        severity: ev.severity,
-                        title: "\(host.name): \(ev.title)",
-                        body: ev.detail
-                    ))
-                }
+            if let boot = state.snapshot?.host.bootId, boot != snap.host.bootId {
+                state.beginBoot()
             }
+            if snap.timestamp > (state.snapshot?.timestamp ?? .min) { state.snapshot = snap }
+            point = HistoryPoint(from: snap)
+        case .summary(let summary):
+            if summary.point.timestamp > (state.summary?.point.timestamp ?? .min) { state.summary = summary }
+            point = summary.point
+        case .event(let event):
+            mergeEvents([event], state: state, host: host, fromStream: true)
+            return
         }
+        guard point.timestamp > (state.lastStreamTimestamp ?? .min) else { return }
+        state.lastStreamTimestamp = point.timestamp
+        state.lastSample = .now
+        state.appendLivePoint(point, maxCount: state.liveLimit)
+        if state.status != .online { state.status = .online }
+        state.lastSeenAt = Date()
+        offlineNotified.remove(host.id)
     }
 
     private func markDisconnected(host: FleetHostConfig, reason: String) {

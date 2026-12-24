@@ -61,6 +61,7 @@ pub struct LinuxCollector {
     prev_total_ticks: Option<CpuTicks>,
     prev_core_ticks: Vec<CpuTicks>,
     prev_scan_at: Option<Instant>,
+    prev_scan_ticks: Option<u64>,
     prev_procs: HashMap<u32, ProcessTotals>,
     top_processes: TopProcesses,
     uid_cache: HashMap<u32, String>,
@@ -97,6 +98,7 @@ impl LinuxCollector {
             prev_total_ticks: None,
             prev_core_ticks: Vec::new(),
             prev_scan_at: None,
+            prev_scan_ticks: None,
             prev_procs: HashMap::new(),
             top_processes: TopProcesses::default(),
             uid_cache: HashMap::new(),
@@ -204,6 +206,11 @@ impl LinuxCollector {
         }
 
         let now = Instant::now();
+        let last_scan = self.prev_scan_ticks;
+        self.prev_scan_ticks = fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map(|secs| (secs * self.clk_tck).ceil() as u64);
         let dt_secs = self
             .prev_scan_at
             .replace(now)
@@ -223,6 +230,8 @@ impl LinuxCollector {
             Ok(e) => e,
             Err(_) => {
                 self.top_processes = TopProcesses::default();
+                self.prev_procs.clear();
+                self.prev_proc_net.clear();
                 return (inode_to_pid, socket_pid_names);
             }
         };
@@ -239,23 +248,22 @@ impl LinuxCollector {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let (name, utime, stime, rss_pages) = match parse_proc_stat(&stat_str) {
+            let (name, utime, stime, started, rss_pages) = match parse_proc_stat(&stat_str) {
                 Some(v) => v,
                 None => continue,
             };
 
             let cpu_secs = utime.saturating_add(stime) as f64 / self.clk_tck;
             let mem_bytes = rss_pages.saturating_mul(self.page_size);
-            let (disk_read, disk_write) = read_proc_io(&proc_dir).unwrap_or((0, 0));
 
             let totals = ProcessTotals {
                 cpu_ns: (cpu_secs * 1_000_000_000.0) as u64,
-                disk_read,
-                disk_write,
+                started,
+                disk: read_proc_io(&proc_dir),
             };
             if dt_secs > 0.05 {
                 let (cpu_pct, r_bps, w_bps) =
-                    totals.rates_since(self.prev_procs.get(&pid), dt_secs);
+                    totals.rates_since(self.prev_procs.get(&pid), last_scan, dt_secs);
                 if cpu_pct >= 0.05 {
                     cpu_candidates.push(CpuCandidate {
                         pid,
@@ -309,6 +317,14 @@ impl LinuxCollector {
             next_prev.insert(pid, totals);
         }
 
+        // A PID may be reused even between two traffic polls. Discard its
+        // old network baseline whenever the process identity changes.
+        self.prev_proc_net.retain(|pid, _| {
+            self.prev_procs
+                .get(pid)
+                .zip(next_prev.get(pid))
+                .is_some_and(|(previous, current)| previous.started == current.started)
+        });
         self.prev_procs = next_prev;
 
         top_k_by(&mut cpu_candidates, TOP_PROCESS_LIMIT, |a, b| {
@@ -811,6 +827,7 @@ impl PlatformCollector for LinuxCollector {
             disks,
             network,
             active_alerts: Vec::new(),
+            storage_degraded: false,
             processes_scanned: scan != ProcessScan::Skip,
         };
 
@@ -855,7 +872,7 @@ fn read_linux_loadavg() -> [f64; 3] {
     ]
 }
 
-fn parse_proc_stat(stat: &str) -> Option<(String, u64, u64, u64)> {
+fn parse_proc_stat(stat: &str) -> Option<(String, u64, u64, u64, u64)> {
     let l = stat.find('(')?;
     let r = stat.rfind(')')?;
     if r <= l {
@@ -867,8 +884,9 @@ fn parse_proc_stat(stat: &str) -> Option<(String, u64, u64, u64)> {
     // rss is index 21.
     let utime = fields.nth(11)?.parse::<u64>().ok()?;
     let stime = fields.next()?.parse::<u64>().ok()?;
-    let rss = fields.nth(8)?.parse::<i64>().ok()?.max(0) as u64;
-    Some((name, utime, stime, rss))
+    let started = fields.nth(6)?.parse::<u64>().ok()?;
+    let rss = fields.nth(1)?.parse::<i64>().ok()?.max(0) as u64;
+    Some((name, utime, stime, started, rss))
 }
 
 fn resolve_linux_proc_user(uid_cache: &mut HashMap<u32, String>, pid: u32) -> String {
@@ -890,16 +908,16 @@ fn read_proc_uid(proc_dir: &Path) -> Option<u32> {
 
 fn read_proc_io(proc_dir: &Path) -> Option<(u64, u64)> {
     let io = fs::read_to_string(proc_dir.join("io")).ok()?;
-    let mut read_bytes = 0_u64;
-    let mut write_bytes = 0_u64;
+    let mut read_bytes = None;
+    let mut write_bytes = None;
     for line in io.lines() {
         if let Some(v) = line.strip_prefix("read_bytes:") {
-            read_bytes = v.trim().parse().unwrap_or(0);
+            read_bytes = v.trim().parse().ok();
         } else if let Some(v) = line.strip_prefix("write_bytes:") {
-            write_bytes = v.trim().parse().unwrap_or(0);
+            write_bytes = v.trim().parse().ok();
         }
     }
-    Some((read_bytes, write_bytes))
+    Some((read_bytes?, write_bytes?))
 }
 
 fn parse_meminfo() -> HashMap<String, u64> {
@@ -1366,10 +1384,11 @@ mod tests {
     #[test]
     fn parse_proc_stat_handles_spaces_parens_and_truncation() {
         let line = "4210 (tmux: server (1)) S 1 4210 4210 0 -1 4194560 120 0 1 0 345 67 0 0 20 0 1 0 9999 123456 890 18446744073709551615 0 0";
-        let (name, utime, stime, rss) = parse_proc_stat(line).expect("valid stat line");
+        let (name, utime, stime, started, rss) = parse_proc_stat(line).expect("valid stat line");
         assert_eq!(name, "tmux: server (1)");
         assert_eq!(utime, 345);
         assert_eq!(stime, 67);
+        assert_eq!(started, 9999);
         assert_eq!(rss, 890);
 
         // Truncated or malformed bytes right after ')' must return None without panicking.

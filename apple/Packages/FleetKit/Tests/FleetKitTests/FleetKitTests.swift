@@ -661,3 +661,199 @@ private final class LoopbackServer: @unchecked Sendable {
     let weekAxis = ChartCurve.timeAxisDescriptor(for: sevenDayPoints)
     #expect(weekAxis.valueDescriptionProvider(1_700_000_000.0) != weekAxis.valueDescriptionProvider(1_700_604_800.0))
 }
+
+@MainActor private func testStore(port: Int) -> (FleetStore, FleetHostConfig, HostRuntimeState) {
+    let store = FleetStore(loadSavedData: false, tokenLoader: { _ in nil }, unauthorizedRetryDelay: .seconds(2))
+    let host = FleetHostConfig(name: "test", address: "127.0.0.1", port: port)
+    let state = HostRuntimeState()
+    store.hosts = [host]
+    store.states[host.id] = state
+    store.selectedHostID = host.id
+    return (store, host, state)
+}
+
+@Test @MainActor func slowDetailsAdvanceWithoutRegressingSummaryOrAlerts() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let server = try LoopbackServer { _ in
+        gate.wait()
+        return LoopbackServer.response(body: sampleSnapshotJSON(timestamp: 3_000))
+    }
+    defer { server.stop(); gate.signal() }
+    let (store, host, state) = testStore(port: server.port)
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
+    store.refreshSnapshot(for: host.id)
+    let newer = try FleetJSON.makeDecoder().decode(StreamMessage.self, from: Data(summaryMessage(timestamp: 5_000).utf8))
+    store.handleStreamMessage(newer, for: host)
+    let received = state.lastSample
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 1_000)), for: host)
+    #expect(state.lastSample == received)
+    gate.signal()
+    await state.detailRequest?.value
+    #expect(state.snapshot?.timestamp == 3_000)
+    #expect(state.summary?.point.timestamp == 5_000)
+    #expect(state.activeAlerts.map(\.id) == ["memory"])
+    #expect(state.livePoints.map(\.timestamp) == [1_000, 5_000])
+}
+
+@Test @MainActor func eventBackfillMergesWithStreamAndDoesNotNotifyTwice() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let server = try LoopbackServer { _ in
+        gate.wait()
+        return LoopbackServer.response(body: #"{"events":[]}"#)
+    }
+    defer { server.stop(); gate.signal() }
+    let (store, host, state) = testStore(port: server.port)
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func add() { lock.withLock { value += 1 } }
+        var count: Int { lock.withLock { value } }
+    }
+    let notifications = Counter()
+    store.onNotification = { _ in notifications.add() }
+    let refresh = Task { await store.refreshEvents(for: host.id) }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while server.requests.isEmpty && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let event = FleetEvent(id: 7, timestamp: 3000, kind: .alertTriggered, severity: .critical, metric: "cpu",
+                           title: "Test", detail: "", processName: nil, processPid: nil, value: nil)
+    store.handleStreamMessage(.event(event), for: host)
+    gate.signal()
+    await refresh.value
+    #expect(state.events.map(\.id) == [7])
+    store.handleStreamMessage(.event(event), for: host)
+    #expect(notifications.count == 1)
+    #expect(state.lastSample == nil)
+}
+
+@Test @MainActor func detailsFollowTabAndReleaseOnClose() async throws {
+    let json = sampleSnapshotJSON(timestamp: 3_000)
+        .replacingOccurrences(of: "\"active_alerts\": []", with: "\"processes_scanned\": false, \"active_alerts\": []")
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: json) }
+    defer { server.stop() }
+    let (store, host, state) = testStore(port: server.port)
+    let snapshot = try FleetJSON.makeDecoder().decode(HostSnapshot.self, from: Data(json.utf8))
+    store.handleStreamMessage(.snapshot(snapshot), for: host)
+    #expect(state.livePoints.first?.topCpuProc == nil)
+    #expect(state.livePoints.first?.topMemProc == nil)
+    store.isShowingDetails = true
+    await state.detailRequest?.value
+    store.selectedTab = .network
+    await state.detailRequest?.value
+    store.showingEvents = true
+    let deadline = ContinuousClock.now + .seconds(2)
+    while server.requests.count < 3 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(server.requests.map { String($0.prefix(through: $0.firstIndex(of: "&") ?? $0.startIndex)) } ==
+        ["GET /v1/snapshot?detail=usage&", "GET /v1/snapshot?detail=network&", "HEAD /v1/snapshot?detail=closed&"])
+    #expect(state.liveLimit == 30)
+    store.isShowingDetails = false
+}
+
+@Test @MainActor func historyRequestsCoalesceAndCacheOnlyRecentWindows() async throws {
+    let server = try LoopbackServer { _ in
+        LoopbackServer.response(body: #"{"window":"7d","resolution_secs":2520,"points":[]}"#)
+    }
+    defer { server.stop() }
+    let (store, host, state) = testStore(port: server.port)
+    async let one: Void = store.refreshHistory(for: host.id, window: .sevenDays)
+    async let two: Void = store.refreshHistory(for: host.id, window: .sevenDays)
+    _ = await (one, two)
+    #expect(server.requests.count == 1)
+    await store.refreshHistory(for: host.id, window: .sixHours)
+    await store.refreshHistory(for: host.id, window: .oneHour)
+    #expect(state.historyByWindow.count == 2)
+    #expect(state.historyByWindow[.sevenDays] == nil)
+}
+
+@Test @MainActor func aStoppedHostCannotAcceptAnOldDetailReply() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let server = try LoopbackServer { _ in
+        gate.wait()
+        return LoopbackServer.response(body: sampleSnapshotJSON(timestamp: 999_999))
+    }
+    defer { server.stop(); gate.signal() }
+    let (store, host, state) = testStore(port: server.port)
+    store.refreshSnapshot(for: host.id)
+    let old = state.detailRequest
+    store.stopAllStreams()
+    gate.signal()
+    await old?.value
+    #expect(state.snapshot == nil)
+    #expect(!state.isRefreshingSnapshot)
+}
+
+@Test @MainActor func onlyNewSamplesAdvanceTheCadenceDeadline() throws {
+    let (store, host, state) = testStore(port: 9470)
+    let start = ContinuousClock.now
+    let snapshot = try makeSampleSnapshot(timestamp: 5_000)
+    store.handleStreamMessage(.snapshot(snapshot), for: host)
+    let first = try #require(state.lastSample)
+    #expect(state.sampleDeadline(since: start) == first + .seconds(10))
+    store.handleStreamMessage(.snapshot(snapshot), for: host)
+    store.handleStreamMessage(.event(FleetEvent(
+        id: 8, timestamp: 6_000, kind: .alertResolved, severity: .info, metric: "cpu",
+        title: "Test", detail: "", processName: nil, processPid: nil, value: nil
+    )), for: host)
+    state.sampleInterval = 30
+    #expect(state.sampleDeadline(since: start) == first + .seconds(90))
+    store.handleStreamMessage(.snapshot(try makeSampleSnapshot(timestamp: 7_000)), for: host)
+    #expect(try #require(state.lastSample) > first)
+}
+
+@Test @MainActor func anOvertakingStreamEventDoesNotSilenceMissedAlerts() async throws {
+    let response = #"{"events":[{"id":9,"timestamp":9000,"kind":"alert_triggered","severity":"warning","title":"missed","detail":"CPU"}]}"#
+    let server = try LoopbackServer { _ in LoopbackServer.response(body: response) }
+    defer { server.stop() }
+    let (store, host, state) = testStore(port: server.port)
+    state.eventsSeeded = true
+    state.eventHighWater = 8
+    let (notices, sink) = AsyncStream<String>.makeStream()
+    store.onNotification = { sink.yield($0.title) }
+    let later = FleetEvent(id: 10, timestamp: 10_000, kind: .alertTriggered, severity: .critical, metric: "cpu",
+                           title: "live", detail: "", processName: nil, processPid: nil, value: nil)
+    store.handleStreamMessage(.event(later), for: host)
+    await store.refreshEvents(for: host.id)
+    await store.refreshEvents(for: host.id)
+    store.handleStreamMessage(.event(later), for: host)
+    sink.finish()
+    var titles: [String] = []
+    for await title in notices { titles.append(title) }
+    #expect(titles == ["test: live", "test: missed"])
+    #expect(state.events.map(\.id) == [10, 9])
+}
+
+@Test func streamParserHandlesSplitUTF8KeepalivesAndCoalescedFrames() throws {
+    let first = snapshotMessage(timestamp: 1_000)
+        .replacingOccurrences(of: "\n", with: "")
+        .replacingOccurrences(of: "linux-tower", with: "München")
+    let next = summaryMessage(timestamp: 3_000).replacingOccurrences(of: "\n", with: "")
+    let input = Data(":ping\r\n\r\nevent: snapshot\r\ndata: \(first)\r\n\ndata:\t\(next)\n\n".utf8)
+    for size in [1, 23, input.count] {
+        var parser = StreamParser()
+        var received: [StreamMessage] = []
+        for i in stride(from: 0, to: input.count, by: size) {
+            try parser.receive(input[i..<min(input.count, i + size)]) { received.append($0) }
+        }
+        try #require(received.count == 2)
+        guard case .snapshot(let snapshot) = received[0], case .summary(let summary) = received[1] else {
+            Issue.record("Expected a snapshot followed by a summary")
+            return
+        }
+        #expect(snapshot.host.hostname == "München")
+        #expect(summary.point.timestamp == 3_000)
+    }
+}
+
+@Test func streamParserBoundsUnterminatedInput() throws {
+    var parser = StreamParser()
+    try parser.receive(Data(repeating: 65, count: StreamParser.maxLineBytes)) { _ in }
+    do {
+        try parser.receive(Data([65, 10])) { _ in }
+        Issue.record("Expected an oversized telemetry line to be rejected")
+    } catch FleetClientError.network(let message) {
+        #expect(message == "Telemetry line too large.")
+    }
+}
